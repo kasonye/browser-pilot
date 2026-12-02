@@ -117,35 +117,48 @@ function getCopilotDirs(): {
   };
 }
 
+export type AgentTarget = 'copilot' | 'claude' | 'codex' | 'opencode' | 'antigravity' | 'all';
+
 export function installAgentSkills(options: {
   global?: boolean;
   projectDir?: string;
   withRules?: boolean;
   withMcp?: boolean;
+  agent?: AgentTarget;
   cliCommand?: string;
 }): InstallSkillsResult {
+  const targetAgent: AgentTarget = options.agent ?? 'all';
+  const matchAgent = (a: Exclude<AgentTarget, 'all'>) => targetAgent === 'all' || targetAgent === a;
   const skillContent = generateSkillMarkdown(options.cliCommand ?? 'bp');
   const installedPaths: string[] = [];
   const updatedRuleFiles: string[] = [];
   const updatedMcpFiles: string[] = [];
-  const mcpScriptPath = resolveMcpEntryScript();
+  const mcpScriptPath = path.resolve(resolveMcpEntryScript());
+  const nodeCommand = process.execPath;
 
   if (options.global) {
     const home = os.homedir();
     const copilot = getCopilotDirs();
-    const globalTargets = [
-      // GitHub Copilot (CLI / VS Code / JetBrains IntelliJ)
-      path.join(home, '.copilot', 'skills', 'browser-pilot', 'SKILL.md'),
-      path.join(copilot.jetbrainsSkillsDir, 'browser-pilot', 'SKILL.md'),
-      // Antigravity
-      path.join(home, '.gemini', 'config', 'skills', 'browser-pilot', 'SKILL.md'),
-      // Claude Code
-      path.join(home, '.claude', 'skills', 'browser-pilot', 'SKILL.md'),
-      // OpenAI Codex
-      path.join(home, '.codex', 'skills', 'browser-pilot', 'SKILL.md'),
-      // OpenCode
-      path.join(home, '.config', 'opencode', 'skills', 'browser-pilot', 'SKILL.md'),
-    ];
+    const globalTargets: string[] = [];
+
+    if (matchAgent('copilot')) {
+      globalTargets.push(
+        path.join(home, '.copilot', 'skills', 'browser-pilot', 'SKILL.md'),
+        path.join(copilot.jetbrainsSkillsDir, 'browser-pilot', 'SKILL.md')
+      );
+    }
+    if (matchAgent('antigravity')) {
+      globalTargets.push(path.join(home, '.gemini', 'config', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
+    if (matchAgent('claude')) {
+      globalTargets.push(path.join(home, '.claude', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
+    if (matchAgent('codex')) {
+      globalTargets.push(path.join(home, '.codex', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
+    if (matchAgent('opencode')) {
+      globalTargets.push(path.join(home, '.config', 'opencode', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
 
     for (const target of globalTargets) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -154,44 +167,52 @@ export function installAgentSkills(options: {
     }
 
     if (options.withRules) {
-      upsertRuleBlock(path.join(home, '.gemini', 'config', 'GEMINI.md'), updatedRuleFiles);
-      upsertRuleBlock(copilot.intellijGlobalInstructions, updatedRuleFiles);
+      if (matchAgent('antigravity')) {
+        upsertRuleBlock(path.join(home, '.gemini', 'config', 'GEMINI.md'), updatedRuleFiles);
+      }
+      if (matchAgent('copilot')) {
+        upsertRuleBlock(copilot.intellijGlobalInstructions, updatedRuleFiles);
+      }
     }
 
     if (options.withMcp) {
-      // GitHub Copilot (IntelliJ & VS Code) uses `"servers"` with `"type": "stdio"`
-      upsertJsonMcpConfig(
-        copilot.intellijMcpJson,
-        'servers',
-        { type: 'stdio', command: 'node', args: [mcpScriptPath] },
-        updatedMcpFiles
-      );
-      upsertJsonMcpConfig(
-        copilot.vscodeUserMcpJson,
-        'servers',
-        { type: 'stdio', command: 'node', args: [mcpScriptPath] },
-        updatedMcpFiles
-      );
-      // Antigravity uses `"mcpServers"`
-      upsertJsonMcpConfig(
-        path.join(home, '.gemini', 'config', 'mcp_config.json'),
-        'mcpServers',
-        { command: 'node', args: [mcpScriptPath] },
-        updatedMcpFiles
-      );
+      if (matchAgent('copilot')) {
+        upsertJsonMcpConfig(
+          copilot.intellijMcpJson,
+          'servers',
+          { type: 'stdio', command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+        upsertJsonMcpConfig(
+          copilot.vscodeUserMcpJson,
+          'servers',
+          { type: 'stdio', command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+      }
+      if (matchAgent('antigravity')) {
+        upsertJsonMcpConfig(
+          path.join(home, '.gemini', 'config', 'mcp_config.json'),
+          'mcpServers',
+          { command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+      }
     }
   }
 
   if (options.projectDir || !options.global) {
     const projRoot = path.resolve(options.projectDir ?? process.cwd());
-    const projSkillTargets = [
-      // GitHub Copilot (VS Code & JetBrains Agent Mode)
-      path.join(projRoot, '.github', 'skills', 'browser-pilot', 'SKILL.md'),
-      // Antigravity / Open Agent Skills
-      path.join(projRoot, '.agents', 'skills', 'browser-pilot', 'SKILL.md'),
-      // Claude Code
-      path.join(projRoot, '.claude', 'skills', 'browser-pilot', 'SKILL.md'),
-    ];
+    const projSkillTargets: string[] = [];
+    if (matchAgent('copilot')) {
+      projSkillTargets.push(path.join(projRoot, '.github', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
+    if (matchAgent('antigravity') || matchAgent('codex') || matchAgent('opencode')) {
+      projSkillTargets.push(path.join(projRoot, '.agents', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
+    if (matchAgent('claude')) {
+      projSkillTargets.push(path.join(projRoot, '.claude', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
 
     for (const target of projSkillTargets) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -200,16 +221,22 @@ export function installAgentSkills(options: {
     }
 
     if (options.withRules) {
-      upsertRuleBlock(path.join(projRoot, '.github', 'copilot-instructions.md'), updatedRuleFiles);
-      upsertRuleBlock(path.join(projRoot, 'AGENTS.md'), updatedRuleFiles);
-      upsertRuleBlock(path.join(projRoot, 'GEMINI.md'), updatedRuleFiles);
+      if (matchAgent('copilot')) {
+        upsertRuleBlock(path.join(projRoot, '.github', 'copilot-instructions.md'), updatedRuleFiles);
+      }
+      if (matchAgent('codex') || matchAgent('opencode') || targetAgent === 'all') {
+        upsertRuleBlock(path.join(projRoot, 'AGENTS.md'), updatedRuleFiles);
+      }
+      if (matchAgent('antigravity')) {
+        upsertRuleBlock(path.join(projRoot, 'GEMINI.md'), updatedRuleFiles);
+      }
     }
 
-    if (options.withMcp) {
+    if (options.withMcp && matchAgent('copilot')) {
       upsertJsonMcpConfig(
         path.join(projRoot, '.vscode', 'mcp.json'),
         'servers',
-        { type: 'stdio', command: 'node', args: [mcpScriptPath] },
+        { type: 'stdio', command: nodeCommand, args: [mcpScriptPath] },
         updatedMcpFiles
       );
     }

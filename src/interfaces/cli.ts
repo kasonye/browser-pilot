@@ -82,7 +82,7 @@ Usage:
   bp handoff [--message <prompt>]
   bp report [--out <report.html>] [--export-spec <flow.spec.ts>] [-s <session>]
   bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
-  bp install-skills [--global] [--project <dir>] [--with-rules] [--with-mcp]
+  bp install-skills [--global] [--project <dir>] [--agent copilot|claude|codex|opencode|antigravity|all] [--with-rules] [--with-mcp]
 
 Global Options:
   -s, --session <id>   Target browser session name (default: "default")
@@ -181,6 +181,7 @@ async function main(): Promise<void> {
       projectDir: strFlag(flags, 'project'),
       withRules: boolFlag(flags, 'with-rules'),
       withMcp: boolFlag(flags, 'with-mcp'),
+      agent: (strFlag(flags, 'agent') as any) ?? 'all',
     });
     if (jsonOut) {
       console.log(JSON.stringify(res, null, 2));
