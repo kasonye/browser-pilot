@@ -1,0 +1,1068 @@
+/**
+ * Browser-Pilot In-Page Micro-Kernel (__bp)
+ * Pre-injected into every frame via Page.addScriptToEvaluateOnNewDocument.
+ * Zero external dependencies. Runs natively in Blink/V8.
+ */
+
+export interface RawProbedNode {
+  bpId: number;
+  tag: string;
+  inputType?: string;
+  explicitRole?: string;
+  inferredRole: string;
+  name: string;
+  value?: string;
+  placeholder?: string;
+  description?: string;
+  interactive: boolean;
+  interactiveSource?: 'native' | 'aria' | 'react' | 'vue' | 'listener' | 'cursor' | 'editable';
+  rect: { x: number; y: number; width: number; height: number };
+  safePoint?: { x: number; y: number };
+  inViewport: boolean;
+  occluded: boolean;
+  occludedByBpId?: number;
+  occludedByDesc?: string;
+  states: {
+    disabled?: boolean;
+    checked?: boolean | 'mixed';
+    expanded?: boolean;
+    selected?: boolean;
+    required?: boolean;
+    invalid?: boolean;
+    readonly?: boolean;
+    focused?: boolean;
+    editable?: boolean;
+  };
+  depth: number;
+  parentBpId?: number;
+  isModal?: boolean;
+  scrollable?: {
+    scrollTop: number;
+    scrollLeft: number;
+    scrollHeight: number;
+    scrollWidth: number;
+    clientHeight: number;
+    clientWidth: number;
+  };
+}
+
+export interface InPageScanPayload {
+  url: string;
+  title: string;
+  viewport: { width: number; height: number };
+  totalDomNodes: number;
+  mutationSeq: number;
+  lastMutationTs: number;
+  activeModalBpId?: number;
+  focusedBpId?: number;
+  nodes: RawProbedNode[];
+}
+
+declare global {
+  interface Window {
+    __bp?: BrowserPilotInPageRuntime;
+  }
+}
+
+const SOM_ROOT_ID = '__bp_som_overlay_root__';
+
+const NATIVE_INTERACTIVE_TAGS = new Set([
+  'BUTTON',
+  'A',
+  'INPUT',
+  'SELECT',
+  'TEXTAREA',
+  'SUMMARY',
+  'OPTION',
+]);
+
+const ARIA_INTERACTIVE_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'combobox',
+  'listbox',
+  'option',
+  'checkbox',
+  'radio',
+  'switch',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'slider',
+  'spinbutton',
+  'treeitem',
+]);
+
+const SEMANTIC_LANDMARK_ROLES = new Set([
+  'dialog',
+  'alertdialog',
+  'alert',
+  'status',
+  'heading',
+  'row',
+  'cell',
+  'columnheader',
+  'navigation',
+  'region',
+]);
+
+class BrowserPilotInPageRuntime {
+  private nextId = 1;
+  private readonly elToId = new WeakMap<Element, number>();
+  private readonly idToEl = new Map<number, WeakRef<Element>>();
+  public mutationSeq = 0;
+  public lastMutationTs = performance.now();
+  private observerInstalled = false;
+
+  constructor() {
+    this.installMutationTracker();
+  }
+
+  private installMutationTracker(): void {
+    if (this.observerInstalled || typeof MutationObserver === 'undefined') return;
+    const attach = () => {
+      const root = document.documentElement;
+      if (!root) {
+        setTimeout(attach, 10);
+        return;
+      }
+      const obs = new MutationObserver((records) => {
+        for (const rec of records) {
+          if (rec.type === 'attributes' && rec.attributeName === 'data-bp-id') {
+            continue;
+          }
+          const targetEl = rec.target as Element;
+          if (targetEl?.id === SOM_ROOT_ID || targetEl?.closest?.(`#${SOM_ROOT_ID}`)) {
+            continue;
+          }
+          this.mutationSeq++;
+          this.lastMutationTs = performance.now();
+          break;
+        }
+      });
+      obs.observe(root, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+      this.observerInstalled = true;
+    };
+    attach();
+  }
+
+  public getOrAssignId(el: Element): number {
+    let id = this.elToId.get(el);
+    if (!id) {
+      id = this.nextId++;
+      this.elToId.set(el, id);
+    }
+    this.idToEl.set(id, new WeakRef(el));
+    if (el.getAttribute('data-bp-id') !== String(id)) {
+      try {
+        el.setAttribute('data-bp-id', String(id));
+      } catch {
+        // SVG or locked element fallback
+      }
+    }
+    return id;
+  }
+
+  public getElementById(bpId: number): Element | null {
+    const ref = this.idToEl.get(bpId);
+    const el = ref?.deref() ?? null;
+    if (el && el.isConnected) return el;
+    const fallback = document.querySelector(`[data-bp-id="${bpId}"]`);
+    if (fallback) {
+      this.idToEl.set(bpId, new WeakRef(fallback));
+    }
+    return fallback;
+  }
+
+  private inspectFrameworkBinding(el: Element): {
+    source?: 'react' | 'vue' | 'listener';
+    labelHint?: string;
+    disabledHint?: boolean;
+  } {
+    const keys = Object.keys(el);
+    for (const key of keys) {
+      if (key.startsWith('__reactProps$')) {
+        const props = (el as any)[key];
+        if (props && typeof props === 'object') {
+          const hasClick =
+            typeof props.onClick === 'function' ||
+            typeof props.onMouseDown === 'function' ||
+            typeof props.onPointerDown === 'function' ||
+            typeof props.onChange === 'function' ||
+            typeof props.onSelect === 'function';
+          const labelHint =
+            typeof props['aria-label'] === 'string'
+              ? props['aria-label']
+              : typeof props.title === 'string'
+                ? props.title
+                : typeof props.placeholder === 'string'
+                  ? props.placeholder
+                  : typeof props.label === 'string'
+                    ? props.label
+                    : undefined;
+          const disabledHint = Boolean(props.disabled || props.isDisabled || props.loading);
+          if (hasClick) {
+            return { source: 'react', labelHint, disabledHint };
+          }
+          if (labelHint || disabledHint) {
+            return { labelHint, disabledHint };
+          }
+        }
+      } else if (key === '__vueParentComponent' || key === '__vnode') {
+        const vnode = (el as any).__vnode ?? (el as any).__vueParentComponent?.vnode;
+        const props = vnode?.props;
+        if (props && (typeof props.onClick === 'function' || typeof props.onChange === 'function')) {
+          return {
+            source: 'vue',
+            labelHint: typeof props.label === 'string' ? props.label : undefined,
+            disabledHint: Boolean(props.disabled),
+          };
+        }
+      }
+    }
+
+    if (
+      typeof (el as HTMLElement).onclick === 'function' ||
+      el.hasAttribute('onclick') ||
+      el.hasAttribute('@click') ||
+      el.hasAttribute('ng-click')
+    ) {
+      return { source: 'listener' };
+    }
+
+    return {};
+  }
+
+  private inferDefaultRole(el: Element, tag: string, inputType?: string): string {
+    switch (tag) {
+      case 'BUTTON':
+        return 'button';
+      case 'A':
+        return el.hasAttribute('href') ? 'link' : 'generic';
+      case 'SELECT':
+        return 'combobox';
+      case 'TEXTAREA':
+        return 'textbox';
+      case 'SUMMARY':
+        return 'button';
+      case 'OPTION':
+        return 'option';
+      case 'DIALOG':
+        return 'dialog';
+      case 'H1':
+      case 'H2':
+      case 'H3':
+      case 'H4':
+      case 'H5':
+      case 'H6':
+        return 'heading';
+      case 'TR':
+        return 'row';
+      case 'TD':
+        return 'cell';
+      case 'TH':
+        return 'columnheader';
+      case 'INPUT': {
+        switch (inputType) {
+          case 'button':
+          case 'submit':
+          case 'reset':
+            return 'button';
+          case 'checkbox':
+            return 'checkbox';
+          case 'radio':
+            return 'radio';
+          case 'file':
+            return 'fileinput';
+          case 'range':
+            return 'slider';
+          case 'number':
+            return 'spinbutton';
+          case 'search':
+            return 'searchbox';
+          default:
+            return 'textbox';
+        }
+      }
+      default:
+        return 'generic';
+    }
+  }
+
+  private extractAccessibleName(el: Element, fwLabelHint?: string): string {
+    const ariaLabel = el.getAttribute('aria-label')?.trim();
+    if (ariaLabel) return ariaLabel;
+
+    const labelledBy = el.getAttribute('aria-labelledby')?.trim();
+    if (labelledBy) {
+      const parts = labelledBy
+        .split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent?.trim() ?? '')
+        .filter(Boolean);
+      if (parts.length > 0) return parts.join(' ');
+    }
+
+    if (el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) {
+      if (el.labels && el.labels.length > 0) {
+        const labelText = Array.from(el.labels)
+          .map((l) => l.textContent?.trim() ?? '')
+          .filter(Boolean)
+          .join(' ');
+        if (labelText) return labelText;
+      }
+      if (el instanceof HTMLInputElement && (el.type === 'submit' || el.type === 'button') && el.value) {
+        return el.value.trim();
+      }
+    }
+
+    const title = el.getAttribute('title')?.trim() || el.getAttribute('alt')?.trim();
+    if (title) return title;
+
+    if (fwLabelHint) return fwLabelHint.trim();
+
+    const placeholder = el.getAttribute('placeholder')?.trim();
+    const rawText = (el as HTMLElement).innerText || el.textContent || '';
+    const compactText = rawText.replace(/\s+/g, ' ').trim();
+    if (compactText && compactText.length <= 120) {
+      return compactText;
+    }
+    if (placeholder) return placeholder;
+
+    return compactText.slice(0, 120);
+  }
+
+  private describeElementShort(el: Element): string {
+    const role = el.getAttribute('role') || el.tagName.toLowerCase();
+    const label =
+      el.getAttribute('aria-label') ||
+      el.id ||
+      (typeof (el as HTMLElement).className === 'string'
+        ? (el as HTMLElement).className.trim().split(/\s+/).slice(0, 2).join('.')
+        : '');
+    return label ? `${role}(${label.slice(0, 40)})` : role;
+  }
+
+  /**
+   * 5-point Blink hit-test solver: verifies if element is truly clickable on top
+   * and computes an unoccluded safe click coordinate even when center has a badge/overlay.
+   */
+  private computeHitTestAndOcclusion(
+    el: Element,
+    rect: { x: number; y: number; width: number; height: number },
+    vw: number,
+    vh: number,
+    ownerDoc: Document,
+    frameOffset: { x: number; y: number }
+  ): {
+    inViewport: boolean;
+    occluded: boolean;
+    safePoint?: { x: number; y: number };
+    occludedByBpId?: number;
+    occludedByDesc?: string;
+  } {
+    if (rect.width < 1 || rect.height < 1) {
+      return { inViewport: false, occluded: false };
+    }
+
+    const visLeft = Math.max(0, rect.x);
+    const visTop = Math.max(0, rect.y);
+    const visRight = Math.min(vw, rect.x + rect.width);
+    const visBottom = Math.min(vh, rect.y + rect.height);
+
+    if (visRight - visLeft < 2 || visBottom - visTop < 2) {
+      return { inViewport: false, occluded: false };
+    }
+
+    const cx = (visLeft + visRight) / 2;
+    const cy = (visTop + visBottom) / 2;
+    const insetX = Math.max(2, (visRight - visLeft) * 0.22);
+    const insetY = Math.max(2, (visBottom - visTop) * 0.22);
+
+    const samplePoints = [
+      { x: cx, y: cy },
+      { x: visLeft + insetX, y: visTop + insetY },
+      { x: visRight - insetX, y: visTop + insetY },
+      { x: visLeft + insetX, y: visBottom - insetY },
+      { x: visRight - insetX, y: visBottom - insetY },
+    ];
+
+    let blockerEl: Element | null = null;
+
+    for (const pt of samplePoints) {
+      const localX = pt.x - frameOffset.x;
+      const localY = pt.y - frameOffset.y;
+      const hit = ownerDoc.elementFromPoint(localX, localY);
+      if (!hit) continue;
+
+      if (hit === el || el.contains(hit) || hit.contains(el)) {
+        // Also verify if inside iframe that top-level document doesn't occlude the iframe at (pt.x, pt.y)
+        if (ownerDoc !== document) {
+          const topHit = document.elementFromPoint(pt.x, pt.y);
+          if (topHit && topHit.tagName !== 'IFRAME' && !topHit.querySelector('iframe')) {
+            blockerEl = topHit;
+            continue;
+          }
+        }
+        return {
+          inViewport: true,
+          occluded: false,
+          safePoint: { x: Math.round(pt.x * 10) / 10, y: Math.round(pt.y * 10) / 10 },
+        };
+      }
+
+      // Check associated <label for="..."> wrapping/overlapping input
+      if (hit.tagName === 'LABEL' && (hit as HTMLLabelElement).control === el) {
+        return {
+          inViewport: true,
+          occluded: false,
+          safePoint: { x: Math.round(pt.x * 10) / 10, y: Math.round(pt.y * 10) / 10 },
+        };
+      }
+
+      if (!blockerEl) blockerEl = hit;
+    }
+
+    let occludedByBpId: number | undefined;
+    let occludedByDesc: string | undefined;
+    if (blockerEl) {
+      const modalAncestor = blockerEl.closest('dialog, [role="dialog"], [role="alertdialog"], .modal');
+      const attributionTarget = modalAncestor ?? blockerEl;
+      occludedByBpId = this.getOrAssignId(attributionTarget);
+      occludedByDesc = this.describeElementShort(attributionTarget);
+    }
+
+    return {
+      inViewport: true,
+      occluded: true,
+      occludedByBpId,
+      occludedByDesc,
+    };
+  }
+
+  public scan(includeNonInteractiveText = true): InPageScanPayload {
+    this.clearSomOverlay();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1440;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 900;
+
+    let totalDomNodes = 0;
+    const nodes: RawProbedNode[] = [];
+    let activeModalBpId: number | undefined;
+    let focusedBpId: number | undefined;
+    const activeEl = document.activeElement;
+
+    const visitRoot = (
+      root: Document | ShadowRoot,
+      ownerDoc: Document,
+      frameOffset: { x: number; y: number },
+      baseDepth: number,
+      parentSemanticBpId?: number
+    ) => {
+      const startEl = root instanceof Document ? root.body ?? root.documentElement : root;
+      if (!startEl) return;
+
+      const walk = (el: Element, depth: number, currentParentBpId?: number) => {
+        if (el.id === SOM_ROOT_ID) return;
+        totalDomNodes++;
+
+        const style = ownerDoc.defaultView?.getComputedStyle(el);
+        if (style) {
+          if (style.display === 'none') return;
+        }
+
+        const tag = el.tagName;
+        const isHiddenVisibility = style?.visibility === 'hidden' || style?.opacity === '0';
+
+        // Handle hidden <input type="file"> specially because custom upload buttons wrap hidden file inputs!
+        const inputType = tag === 'INPUT' ? ((el as HTMLInputElement).type || 'text').toLowerCase() : undefined;
+        const isFileInput = inputType === 'file';
+
+        const explicitRole = el.getAttribute('role')?.trim().toLowerCase() || undefined;
+        const inferredRole = explicitRole ?? this.inferDefaultRole(el, tag, inputType);
+        const fw = this.inspectFrameworkBinding(el);
+        const isContentEditable =
+          (el as HTMLElement).isContentEditable &&
+          (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '');
+
+        let interactive = false;
+        let interactiveSource: RawProbedNode['interactiveSource'];
+
+        if (NATIVE_INTERACTIVE_TAGS.has(tag)) {
+          if (tag !== 'A' || el.hasAttribute('href') || fw.source || explicitRole) {
+            interactive = true;
+            interactiveSource = 'native';
+          }
+        }
+        if (!interactive && explicitRole && ARIA_INTERACTIVE_ROLES.has(explicitRole)) {
+          interactive = true;
+          interactiveSource = 'aria';
+        }
+        if (!interactive && isContentEditable) {
+          interactive = true;
+          interactiveSource = 'editable';
+        }
+        if (!interactive && fw.source) {
+          interactive = true;
+          interactiveSource = fw.source;
+        }
+
+        const rawRect = el.getBoundingClientRect();
+        const rect = {
+          x: Math.round((rawRect.left + frameOffset.x) * 10) / 10,
+          y: Math.round((rawRect.top + frameOffset.y) * 10) / 10,
+          width: Math.round(rawRect.width * 10) / 10,
+          height: Math.round(rawRect.height * 10) / 10,
+        };
+
+        if (
+          !interactive &&
+          style?.cursor === 'pointer' &&
+          rect.width >= 8 &&
+          rect.height >= 8 &&
+          rect.width <= 700 &&
+          rect.height <= 180
+        ) {
+          // Only mark leaf-ish pointer elements to avoid marking giant card wrappers unnecessarily
+          const hasInteractiveChild = el.querySelector('button, a, input, select, textarea, [role="button"]');
+          if (!hasInteractiveChild) {
+            interactive = true;
+            interactiveSource = 'cursor';
+          }
+        }
+
+        const isModal =
+          (inferredRole === 'dialog' ||
+            inferredRole === 'alertdialog' ||
+            el.classList.contains('modal')) &&
+          rect.width > 50 &&
+          rect.height > 50 &&
+          !isHiddenVisibility;
+
+        const isScrollContainer =
+          el !== document.body &&
+          el !== document.documentElement &&
+          el.scrollHeight > el.clientHeight + 8 &&
+          style !== undefined &&
+          /(auto|scroll|overlay)/.test(style.overflowY);
+
+        const isLandmark =
+          isModal ||
+          SEMANTIC_LANDMARK_ROLES.has(inferredRole) ||
+          el.classList.contains('invalid-feedback') ||
+          el.classList.contains('error-message') ||
+          el.classList.contains('toast');
+
+        let directText = '';
+        const isAssociatedLabel = tag === 'LABEL' && Boolean((el as HTMLLabelElement).control);
+        if (!interactive && !isAssociatedLabel && includeNonInteractiveText) {
+          for (let i = 0; i < el.childNodes.length; i++) {
+            const cn = el.childNodes[i];
+            if (cn.nodeType === 3) {
+              directText += cn.nodeValue ?? '';
+            }
+          }
+          directText = directText.replace(/\s+/g, ' ').trim();
+        }
+
+        const shouldEmit =
+          (!isHiddenVisibility || isFileInput) &&
+          (interactive || isLandmark || isScrollContainer || (directText.length > 0 && rect.width > 0 && rect.height > 0));
+
+        let nextParentBpId = currentParentBpId;
+
+        if (shouldEmit && (rect.width > 0 || rect.height > 0 || isFileInput)) {
+          const bpId = this.getOrAssignId(el);
+          if (isModal) {
+            activeModalBpId = bpId;
+          }
+          const isFocused = el === activeEl || el === ownerDoc.activeElement;
+          if (isFocused) {
+            focusedBpId = bpId;
+          }
+
+          const hit = isFileInput && (rect.width < 2 || rect.height < 2)
+            ? { inViewport: true, occluded: false, safePoint: undefined }
+            : this.computeHitTestAndOcclusion(el, rect, vw, vh, ownerDoc, frameOffset);
+
+          const states: RawProbedNode['states'] = {};
+          const disabled =
+            (el as HTMLButtonElement).disabled === true ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            Boolean(fw.disabledHint) ||
+            el.classList.contains('disabled') ||
+            el.classList.contains('is-disabled') ||
+            el.classList.contains('is-loading');
+          if (disabled) states.disabled = true;
+
+          if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+            states.checked = el.indeterminate ? 'mixed' : el.checked;
+          } else if (el.hasAttribute('aria-checked')) {
+            const ac = el.getAttribute('aria-checked');
+            states.checked = ac === 'mixed' ? 'mixed' : ac === 'true';
+          }
+
+          if (el.hasAttribute('aria-expanded')) {
+            states.expanded = el.getAttribute('aria-expanded') === 'true';
+          } else if (tag === 'DETAILS') {
+            states.expanded = (el as HTMLDetailsElement).open;
+          }
+
+          if (el instanceof HTMLOptionElement) {
+            states.selected = el.selected;
+          } else if (el.getAttribute('aria-selected') === 'true') {
+            states.selected = true;
+          }
+
+          if ((el as HTMLInputElement).required || el.getAttribute('aria-required') === 'true') {
+            states.required = true;
+          }
+          if (
+            el.getAttribute('aria-invalid') === 'true' ||
+            el.classList.contains('is-invalid') ||
+            (el instanceof HTMLInputElement && !el.validity.valid && el.value.length > 0)
+          ) {
+            states.invalid = true;
+          }
+          if ((el as HTMLInputElement).readOnly || el.getAttribute('aria-readonly') === 'true') {
+            states.readonly = true;
+          }
+          if (isFocused) states.focused = true;
+          if (isContentEditable) states.editable = true;
+
+          let value: string | undefined;
+          if (el instanceof HTMLInputElement) {
+            if (el.type !== 'button' && el.type !== 'submit' && el.type !== 'checkbox' && el.type !== 'radio') {
+              value = el.type === 'password' && el.value ? '********' : el.value;
+            }
+          } else if (el instanceof HTMLTextAreaElement) {
+            value = el.value;
+          } else if (el instanceof HTMLSelectElement) {
+            const selectedOpt = el.selectedOptions?.[0];
+            value = selectedOpt ? selectedOpt.text.trim() || el.value : el.value;
+          } else if (isContentEditable) {
+            value = ((el as HTMLElement).innerText || '').trim().slice(0, 200);
+          }
+
+          const name = interactive || isLandmark
+            ? this.extractAccessibleName(el, fw.labelHint)
+            : directText.slice(0, 140);
+
+          nodes.push({
+            bpId,
+            tag: tag.toLowerCase(),
+            inputType,
+            explicitRole,
+            inferredRole: !interactive && !isLandmark && directText ? 'text' : inferredRole,
+            name,
+            value,
+            placeholder: el.getAttribute('placeholder') ?? undefined,
+            description: el.getAttribute('aria-description') ?? undefined,
+            interactive,
+            interactiveSource,
+            rect,
+            safePoint: hit.safePoint,
+            inViewport: hit.inViewport,
+            occluded: hit.occluded,
+            occludedByBpId: hit.occludedByBpId,
+            occludedByDesc: hit.occludedByDesc,
+            states,
+            depth,
+            parentBpId: currentParentBpId,
+            isModal,
+            scrollable: isScrollContainer
+              ? {
+                  scrollTop: Math.round(el.scrollTop),
+                  scrollLeft: Math.round(el.scrollLeft),
+                  scrollHeight: Math.round(el.scrollHeight),
+                  scrollWidth: Math.round(el.scrollWidth),
+                  clientHeight: Math.round(el.clientHeight),
+                  clientWidth: Math.round(el.clientWidth),
+                }
+              : undefined,
+          });
+
+          nextParentBpId = bpId;
+        }
+
+        // Pierce Open Shadow DOM
+        if (el.shadowRoot) {
+          for (let i = 0; i < el.shadowRoot.children.length; i++) {
+            walk(el.shadowRoot.children[i], depth + 1, nextParentBpId);
+          }
+        }
+
+        // Pierce Same-Origin Iframe seamlessly (e.g. TinyMCE rich text editor)
+        if (tag === 'IFRAME') {
+          try {
+            const iframeEl = el as HTMLIFrameElement;
+            const childDoc = iframeEl.contentDocument;
+            if (childDoc) {
+              const iframeRect = iframeEl.getBoundingClientRect();
+              visitRoot(
+                childDoc,
+                childDoc,
+                {
+                  x: frameOffset.x + iframeRect.left + iframeEl.clientLeft,
+                  y: frameOffset.y + iframeRect.top + iframeEl.clientTop,
+                },
+                depth + 1,
+                nextParentBpId
+              );
+            }
+          } catch {
+            // Cross-origin iframe is handled via CDP OOP-iframe session multiplexer
+          }
+        }
+
+        // Do not recurse inside leaf native controls like <button> or <a> unless they contain inputs
+        if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') {
+          return;
+        }
+
+        for (let i = 0; i < el.children.length; i++) {
+          walk(el.children[i], depth + 1, nextParentBpId);
+        }
+      };
+
+      if (startEl instanceof Element) {
+        walk(startEl, baseDepth, parentSemanticBpId);
+      } else {
+        for (let i = 0; i < startEl.children.length; i++) {
+          walk(startEl.children[i], baseDepth, parentSemanticBpId);
+        }
+      }
+    };
+
+    visitRoot(document, document, { x: 0, y: 0 }, 0, undefined);
+
+    return {
+      url: location.href,
+      title: document.title,
+      viewport: { width: vw, height: vh },
+      totalDomNodes,
+      mutationSeq: this.mutationSeq,
+      lastMutationTs: this.lastMutationTs,
+      activeModalBpId,
+      focusedBpId,
+      nodes,
+    };
+  }
+
+  /**
+   * Scrolls nearest scrollable ancestor(s) & window so target sits cleanly in center,
+   * then re-evaluates hit-test coordinates.
+   */
+  public scrollElementIntoSafeView(bpId: number): {
+    ok: boolean;
+    scrolled: boolean;
+    rect?: { x: number; y: number; width: number; height: number };
+    safePoint?: { x: number; y: number };
+    occluded?: boolean;
+    occludedByDesc?: string;
+  } {
+    const el = this.getElementById(bpId);
+    if (!el) return { ok: false, scrolled: false };
+
+    const beforeRect = el.getBoundingClientRect();
+    let scrolled = false;
+
+    // Scroll nearest scrollable containers explicitly (critical for virtualized tables / modals)
+    let parent = el.parentElement;
+    while (parent && parent !== document.body && parent !== document.documentElement) {
+      const st = getComputedStyle(parent);
+      if (parent.scrollHeight > parent.clientHeight + 4 && /(auto|scroll|overlay)/.test(st.overflowY)) {
+        const pRect = parent.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        if (elRect.top < pRect.top + 16 || elRect.bottom > pRect.bottom - 16) {
+          const targetOffset = elRect.top - pRect.top - pRect.height / 2 + elRect.height / 2;
+          parent.scrollTop += targetOffset;
+          scrolled = true;
+        }
+      }
+      parent = parent.parentElement;
+    }
+
+    const midRect = el.getBoundingClientRect();
+    const vw = window.innerWidth || 1440;
+    const vh = window.innerHeight || 900;
+    if (midRect.top < 8 || midRect.bottom > vh - 8 || midRect.left < 0 || midRect.right > vw) {
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+      scrolled = true;
+    }
+
+    const afterRect = el.getBoundingClientRect();
+    if (Math.abs(afterRect.top - beforeRect.top) > 1 || Math.abs(afterRect.left - beforeRect.left) > 1) {
+      scrolled = true;
+    }
+
+    const ownerDoc = el.ownerDocument || document;
+    let frameOffset = { x: 0, y: 0 };
+    if (ownerDoc !== document) {
+      const iframes = document.querySelectorAll('iframe');
+      for (const ifr of Array.from(iframes)) {
+        try {
+          if (ifr.contentDocument === ownerDoc) {
+            const ir = ifr.getBoundingClientRect();
+            frameOffset = { x: ir.left + ifr.clientLeft, y: ir.top + ifr.clientTop };
+            break;
+          }
+        } catch {
+          // ignore cross-origin
+        }
+      }
+    }
+
+    const rect = {
+      x: Math.round((afterRect.left + frameOffset.x) * 10) / 10,
+      y: Math.round((afterRect.top + frameOffset.y) * 10) / 10,
+      width: Math.round(afterRect.width * 10) / 10,
+      height: Math.round(afterRect.height * 10) / 10,
+    };
+
+    const hit = this.computeHitTestAndOcclusion(el, rect, vw, vh, ownerDoc, frameOffset);
+    return {
+      ok: true,
+      scrolled,
+      rect,
+      safePoint: hit.safePoint,
+      occluded: hit.occluded,
+      occludedByDesc: hit.occludedByDesc,
+    };
+  }
+
+  /**
+   * Framework-safe value synchronization defeating React _valueTracker & Vue v-model traps.
+   */
+  public syncValue(bpId: number, value: string): { ok: boolean; previousValue?: string; currentValue?: string; reason?: string } {
+    let el = this.getElementById(bpId);
+    if (!el) return { ok: false, reason: 'Element detached' };
+
+    // Auto-forward <label for="..."> or wrapper container to its underlying form control
+    if (el instanceof HTMLLabelElement && el.control) {
+      el = el.control;
+    } else if (
+      !(el instanceof HTMLInputElement) &&
+      !(el instanceof HTMLTextAreaElement) &&
+      !(el instanceof HTMLSelectElement) &&
+      !(el as HTMLElement).isContentEditable
+    ) {
+      const nestedInput = el.querySelector('input:not([type="hidden"]), textarea, select');
+      if (nestedInput) el = nestedInput;
+    }
+
+    (el as HTMLElement).focus();
+
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      const previousValue = el.value;
+      const proto = el instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+
+      if (nativeSetter) {
+        nativeSetter.call(el, value);
+      } else {
+        el.value = value;
+      }
+
+      // Reset React 16-19 internal _valueTracker AFTER setting DOM value so React sees old != new on input event
+      const tracker = (el as any)._valueTracker;
+      if (tracker && typeof tracker.setValue === 'function') {
+        tracker.setValue(previousValue);
+      }
+
+      el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value, inputType: 'insertText' }));
+      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+
+      return { ok: true, previousValue, currentValue: el.value };
+    }
+
+    if (el instanceof HTMLSelectElement) {
+      const previousValue = el.value;
+      let matchedOpt: HTMLOptionElement | undefined;
+      for (const opt of Array.from(el.options)) {
+        if (opt.value === value || opt.text.trim() === value || opt.label.trim() === value) {
+          matchedOpt = opt;
+          break;
+        }
+      }
+      if (!matchedOpt) {
+        const lower = value.toLowerCase();
+        matchedOpt = Array.from(el.options).find(
+          (o) => o.text.trim().toLowerCase().includes(lower) || o.value.toLowerCase() === lower
+        );
+      }
+      if (!matchedOpt) {
+        return {
+          ok: false,
+          reason: `Option "${value}" not found in <select>. Available: ${Array.from(el.options)
+            .map((o) => `${o.text.trim()}(${o.value})`)
+            .slice(0, 12)
+            .join(', ')}`,
+        };
+      }
+
+      const nativeSelectSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
+      const tracker = (el as any)._valueTracker;
+      if (tracker && typeof tracker.setValue === 'function') {
+        tracker.setValue(previousValue);
+      }
+      if (nativeSelectSetter) {
+        nativeSelectSetter.call(el, matchedOpt.value);
+      } else {
+        el.value = matchedOpt.value;
+      }
+      matchedOpt.selected = true;
+
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      return { ok: true, previousValue, currentValue: el.value };
+    }
+
+    if ((el as HTMLElement).isContentEditable) {
+      const htmlEl = el as HTMLElement;
+      const previousValue = htmlEl.innerText;
+      htmlEl.innerText = value;
+      htmlEl.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value, inputType: 'insertText' }));
+      htmlEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true, previousValue, currentValue: htmlEl.innerText };
+    }
+
+    return { ok: false, reason: `Element <${el.tagName.toLowerCase()}> is not a fillable control` };
+  }
+
+  /**
+   * Synthesizes real File objects + DataTransfer drop events for custom React/Vue dropzones.
+   */
+  public dispatchFileDrop(
+    bpId: number,
+    filesPayload: Array<{ name: string; mimeType: string; base64: string }>
+  ): { ok: boolean; mode: string } {
+    const el = this.getElementById(bpId);
+    if (!el) return { ok: false, mode: 'detached' };
+
+    const dt = new DataTransfer();
+    for (const f of filesPayload) {
+      const binStr = atob(f.base64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      const file = new File([bytes], f.name, { type: f.mimeType });
+      dt.items.add(file);
+    }
+
+    // Check if element itself or child is <input type="file">
+    const fileInput =
+      el instanceof HTMLInputElement && el.type === 'file'
+        ? el
+        : (el.querySelector('input[type="file"]') as HTMLInputElement | null);
+
+    if (fileInput) {
+      const tracker = (fileInput as any)._valueTracker;
+      if (tracker && typeof tracker.setValue === 'function') {
+        tracker.setValue('');
+      }
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      return { ok: true, mode: 'file-input' };
+    }
+
+    for (const evtName of ['dragenter', 'dragover', 'drop'] as const) {
+      const evt = new DragEvent(evtName, {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+      });
+      el.dispatchEvent(evt);
+    }
+    return { ok: true, mode: 'drag-drop' };
+  }
+
+  /**
+   * Waits for N consecutive requestAnimationFrame ticks + DOM mutation quiet window inside Blink.
+   */
+  public async waitDomQuiet(quietWindowMs = 34, maxWaitMs = 600): Promise<{ waitedMs: number; mutationSeq: number }> {
+    const start = performance.now();
+    return new Promise((resolve) => {
+      const check = () => {
+        const now = performance.now();
+        const elapsed = now - start;
+        const sinceLastMut = now - this.lastMutationTs;
+        if (sinceLastMut >= quietWindowMs || elapsed >= maxWaitMs) {
+          // Ensure at least one layout paint frame settles
+          requestAnimationFrame(() => {
+            resolve({
+              waitedMs: Math.round(performance.now() - start),
+              mutationSeq: this.mutationSeq,
+            });
+          });
+          return;
+        }
+        setTimeout(check, 12);
+      };
+      requestAnimationFrame(check);
+    });
+  }
+
+  /**
+   * Renders collision-avoiding Set-of-Mark [eN] visual badges for multimodal grounding.
+   */
+  public renderSomOverlay(
+    items: Array<{ ref: string; x: number; y: number; width: number; height: number }>
+  ): void {
+    this.clearSomOverlay();
+    const container = document.createElement('div');
+    container.id = SOM_ROOT_ID;
+    container.style.cssText =
+      'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;font-family:Consolas,monospace;';
+
+    const placedBadges: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const palette = ['#e11d48', '#2563eb', '#059669', '#d97706', '#7c3aed', '#0891b2'];
+
+    items.forEach((item, idx) => {
+      const color = palette[idx % palette.length];
+      const box = document.createElement('div');
+      box.style.cssText = `position:fixed;left:${item.x}px;top:${item.y}px;width:${item.width}px;height:${item.height}px;border:2px solid ${color};border-radius:3px;box-sizing:border-box;background:${color}12;`;
+      container.appendChild(box);
+
+      const badgeW = item.ref.length * 8 + 10;
+      const badgeH = 18;
+      let bx = Math.max(0, item.x);
+      let by = item.y >= badgeH + 2 ? item.y - badgeH : item.y + 2;
+
+      // Greedy collision shift if overlapping previous badge
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const collides = placedBadges.some(
+          (p) => Math.abs(p.x - bx) < (p.w + badgeW) / 2 && Math.abs(p.y - by) < badgeH
+        );
+        if (!collides) break;
+        bx = Math.min((window.innerWidth || 1440) - badgeW, bx + badgeW + 3);
+      }
+      placedBadges.push({ x: bx, y: by, w: badgeW, h: badgeH });
+
+      const badge = document.createElement('div');
+      badge.textContent = item.ref;
+      badge.style.cssText = `position:fixed;left:${bx}px;top:${by}px;height:${badgeH}px;line-height:${badgeH}px;padding:0 4px;background:${color};color:#fff;font-size:11px;font-weight:700;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,0.35);white-space:nowrap;`;
+      container.appendChild(badge);
+    });
+
+    (document.body ?? document.documentElement).appendChild(container);
+  }
+
+  public clearSomOverlay(): void {
+    document.getElementById(SOM_ROOT_ID)?.remove();
+  }
+}
+
+if (typeof window !== 'undefined' && !window.__bp) {
+  window.__bp = new BrowserPilotInPageRuntime();
+}

@@ -1,0 +1,374 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { WebSocketServer } from 'ws';
+import { BpError } from '../protocol/errors.js';
+import type {
+  ActionCommand,
+  AssertOptions,
+  DaemonRequest,
+  DaemonResponse,
+  SessionAttachParams,
+  SessionOpenParams,
+} from '../protocol/ipc.js';
+import type { SnapshotOptions } from '../protocol/snapshot.js';
+import { BrowserSession } from './session.js';
+
+export function getDefaultDaemonEndpoint(): string {
+  if (process.env.BP_DAEMON_PIPE) return process.env.BP_DAEMON_PIPE;
+  if (process.platform === 'win32') {
+    return '\\\\.\\pipe\\browser-pilot-daemon-v1';
+  }
+  const username = os.userInfo().username.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(os.tmpdir(), `browser-pilot-${username}-v1.sock`);
+}
+
+export const DEFAULT_EXT_RELAY_PORT = Number(process.env.BP_EXT_PORT ?? 19222);
+
+/**
+ * Persistent Sub-2ms Named Pipe / Unix Domain Socket Daemon Server
+ * + Localhost WebSocket Relay for the Chrome MV3 Extension Bridge.
+ */
+export class DaemonServer {
+  private readonly sessions = new Map<string, BrowserSession>();
+  private ipcServer?: net.Server;
+  private extRelayServer?: WebSocketServer;
+  private idleTimer?: NodeJS.Timeout;
+  private readonly endpoint: string;
+  private readonly idleTimeoutMs: number;
+  private hasActiveExtClient = false;
+
+  constructor(endpoint = getDefaultDaemonEndpoint(), idleTimeoutMs = 45 * 60 * 1000) {
+    this.endpoint = endpoint;
+    this.idleTimeoutMs = idleTimeoutMs;
+  }
+
+  async start(): Promise<string> {
+    if (process.platform !== 'win32' && fs.existsSync(this.endpoint)) {
+      // Probe if existing socket is stale before unlinking
+      const alive = await this.probeSocketAlive(this.endpoint);
+      if (!alive) {
+        try {
+          fs.unlinkSync(this.endpoint);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const srv = net.createServer((socket) => this.handleClientSocket(socket));
+      srv.once('error', reject);
+      srv.listen(this.endpoint, () => {
+        srv.removeListener('error', reject);
+        this.ipcServer = srv;
+        resolve();
+      });
+    });
+
+    this.startExtensionRelay();
+    this.resetIdleTimer();
+    return this.endpoint;
+  }
+
+  private startExtensionRelay(): void {
+    try {
+      const wss = new WebSocketServer({ host: '127.0.0.1', port: DEFAULT_EXT_RELAY_PORT });
+      let extensionSocket: import('ws').WebSocket | undefined;
+      const cdpClients = new Set<import('ws').WebSocket>();
+
+      wss.on('connection', (ws, req) => {
+        const urlPath = req.url ?? '/';
+        if (urlPath.startsWith('/extension')) {
+          extensionSocket = ws;
+          this.hasActiveExtClient = true;
+          ws.on('message', (data) => {
+            const text = typeof data === 'string' ? data : data.toString('utf8');
+            for (const client of cdpClients) {
+              if (client.readyState === client.OPEN) client.send(text);
+            }
+          });
+          ws.on('close', () => {
+            if (extensionSocket === ws) {
+              extensionSocket = undefined;
+              this.hasActiveExtClient = false;
+            }
+          });
+        } else if (urlPath.startsWith('/cdp')) {
+          cdpClients.add(ws);
+          ws.on('message', (data) => {
+            const text = typeof data === 'string' ? data : data.toString('utf8');
+            if (extensionSocket && extensionSocket.readyState === extensionSocket.OPEN) {
+              extensionSocket.send(text);
+            }
+          });
+          ws.on('close', () => cdpClients.delete(ws));
+        }
+      });
+
+      wss.on('error', () => {
+        // Ignore port conflict if secondary daemon instance runs under custom pipe
+      });
+      this.extRelayServer = wss;
+    } catch {
+      // Non-fatal if extension relay port is unavailable
+    }
+  }
+
+  private probeSocketAlive(sockPath: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      const s = net.connect(sockPath);
+      s.once('connect', () => {
+        s.destroy();
+        resolve(true);
+      });
+      s.once('error', () => resolve(false));
+    });
+  }
+
+  private resetIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.idleTimeoutMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      if (this.sessions.size === 0) {
+        void this.stop().then(() => process.exit(0));
+      } else {
+        this.resetIdleTimer();
+      }
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
+  }
+
+  private handleClientSocket(socket: net.Socket): void {
+    let buffer = '';
+    socket.setEncoding('utf8');
+
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      let nl = buffer.indexOf('\n');
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line.length > 0) {
+          void this.processLine(socket, line);
+        }
+        nl = buffer.indexOf('\n');
+      }
+    });
+
+    socket.on('error', () => {
+      // client disconnected abruptly
+    });
+  }
+
+  private async processLine(socket: net.Socket, line: string): Promise<void> {
+    this.resetIdleTimer();
+    let req: DaemonRequest;
+    try {
+      req = JSON.parse(line) as DaemonRequest;
+    } catch {
+      return;
+    }
+
+    let response: DaemonResponse;
+    try {
+      const result = await this.dispatch(req);
+      response = { id: req.id, ok: true, result };
+    } catch (err) {
+      if (err instanceof BpError) {
+        response = {
+          id: req.id,
+          ok: false,
+          error: {
+            code: err.code,
+            message: err.message,
+            suggestion: err.suggestion,
+            details: err.details,
+          },
+        };
+      } else {
+        response = {
+          id: req.id,
+          ok: false,
+          error: {
+            code: 'CDP_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+    }
+
+    if (!socket.destroyed) {
+      socket.write(JSON.stringify(response) + '\n');
+    }
+  }
+
+  private requireSession(sessionId = 'default'): BrowserSession {
+    const s = this.sessions.get(sessionId);
+    if (!s) {
+      throw new BpError('SESSION_NOT_FOUND', `Browser session "${sessionId}" is not open.`, {
+        suggestion: `Run "bp open <url>" or "bp attach --chrome" first.`,
+      });
+    }
+    return s;
+  }
+
+  async dispatch(req: DaemonRequest): Promise<unknown> {
+    const sid = req.sessionId ?? 'default';
+    const p = (req.params ?? {}) as Record<string, any>;
+
+    switch (req.method) {
+      case 'ping':
+        return { pong: true, pid: process.pid, openSessions: Array.from(this.sessions.keys()) };
+
+      case 'shutdown':
+        setTimeout(() => {
+          void this.stop().then(() => process.exit(0));
+        }, 30);
+        return { shuttingDown: true };
+
+      case 'session.open': {
+        const openParams: SessionOpenParams = { ...p, sessionId: p.sessionId ?? sid };
+        const targetId = openParams.sessionId!;
+        const existing = this.sessions.get(targetId);
+        if (existing) {
+          if (openParams.url) {
+            const r = await existing.act({ op: 'goto', value: openParams.url, expectEffect: false });
+            return { sessionId: targetId, reused: true, snapshot: r.snapshot };
+          }
+          const snap = await existing.observe({ full: true });
+          return { sessionId: targetId, reused: true, snapshot: snap };
+        }
+        const created = await BrowserSession.launch(openParams);
+        this.sessions.set(targetId, created);
+        const snap = await created.observe({ full: true });
+        return { sessionId: targetId, reused: false, snapshot: snap };
+      }
+
+      case 'session.attach': {
+        const attachParams: SessionAttachParams = {
+          mode: p.mode ?? 'chrome-auto',
+          cdpUrl: p.cdpUrl,
+          targetUrlFilter: p.targetUrlFilter,
+          sessionId: p.sessionId ?? sid,
+          softErrorRules: p.softErrorRules,
+        };
+        const targetId = attachParams.sessionId!;
+        const existing = this.sessions.get(targetId);
+        if (existing) {
+          await existing.close();
+          this.sessions.delete(targetId);
+        }
+        const extRelayUrl = this.hasActiveExtClient
+          ? `ws://127.0.0.1:${DEFAULT_EXT_RELAY_PORT}/cdp`
+          : undefined;
+        const attached = await BrowserSession.attach(attachParams, extRelayUrl);
+        this.sessions.set(targetId, attached);
+        const snap = await attached.observe({ full: true });
+        return { sessionId: targetId, mode: attachParams.mode, snapshot: snap };
+      }
+
+      case 'session.list': {
+        return Array.from(this.sessions.values()).map((s) => ({
+          sessionId: s.id,
+          mode: s.mode,
+          role: s.role,
+          tabs: s.listTabs(),
+        }));
+      }
+
+      case 'session.close': {
+        if (p.all) {
+          const ids = Array.from(this.sessions.keys());
+          for (const s of this.sessions.values()) {
+            await s.close().catch(() => {});
+          }
+          this.sessions.clear();
+          return { closed: ids };
+        }
+        const existing = this.sessions.get(sid);
+        if (existing) {
+          await existing.close();
+          this.sessions.delete(sid);
+          return { closed: [sid] };
+        }
+        return { closed: [] };
+      }
+
+      case 'session.tabs':
+        return this.requireSession(sid).listTabs();
+
+      case 'session.switchTab':
+        return this.requireSession(sid).switchTab(p.target);
+
+      case 'session.newTab':
+        return this.requireSession(sid).newTab(p.url);
+
+      case 'session.saveState':
+        return { path: await this.requireSession(sid).saveStorageState(p.filePath ?? 'auth-state.json') };
+
+      case 'session.loadState':
+        await this.requireSession(sid).loadStorageState(p.filePath ?? 'auth-state.json');
+        return { loaded: true };
+
+      case 'observe':
+        return this.requireSession(sid).observe(p as SnapshotOptions);
+
+      case 'act':
+        return this.requireSession(sid).act(p.command as ActionCommand, Boolean(p.recordScreenshot));
+
+      case 'batch':
+        return this.requireSession(sid).batch(p.steps as ActionCommand[]);
+
+      case 'assert':
+        return this.requireSession(sid).assert(p as AssertOptions);
+
+      case 'telemetry.inspect':
+        return this.requireSession(sid).inspectNetwork({
+          last: p.last,
+          reqId: p.reqId,
+          anomaliesOnly: p.anomaliesOnly,
+        });
+
+      case 'telemetry.clear':
+        this.requireSession(sid).telemetry.clear();
+        return { cleared: true };
+
+      case 'report.export':
+        return this.requireSession(sid).exportReport({
+          htmlPath: p.htmlPath,
+          specPath: p.specPath,
+        });
+
+      default:
+        throw new BpError('INVALID_PARAMS', `Unknown daemon method: ${String(req.method)}`);
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    for (const s of this.sessions.values()) {
+      await s.close().catch(() => {});
+    }
+    this.sessions.clear();
+
+    if (this.extRelayServer) {
+      await new Promise<void>((r) => this.extRelayServer!.close(() => r()));
+      this.extRelayServer = undefined;
+    }
+
+    if (this.ipcServer) {
+      await new Promise<void>((r) => this.ipcServer!.close(() => r()));
+      this.ipcServer = undefined;
+    }
+
+    if (process.platform !== 'win32' && fs.existsSync(this.endpoint)) {
+      try {
+        fs.unlinkSync(this.endpoint);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}

@@ -1,0 +1,107 @@
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export type InteractiveSource =
+  | 'native'
+  | 'aria'
+  | 'react'
+  | 'vue'
+  | 'listener'
+  | 'cursor'
+  | 'editable';
+
+export interface NodeStates {
+  disabled?: boolean;
+  checked?: boolean | 'mixed';
+  expanded?: boolean;
+  selected?: boolean;
+  required?: boolean;
+  invalid?: boolean;
+  readonly?: boolean;
+  focused?: boolean;
+  editable?: boolean;
+}
+
+export interface ScrollMetrics {
+  scrollTop: number;
+  scrollLeft: number;
+  scrollHeight: number;
+  scrollWidth: number;
+  clientHeight: number;
+  clientWidth: number;
+}
+
+export interface SemanticNode {
+  ref: string;
+  frameId: string;
+  cdpSessionId?: string;
+  backendNodeId: number;
+  tag: string;
+  inputType?: string;
+  role: string;
+  name: string;
+  value?: string;
+  placeholder?: string;
+  description?: string;
+  interactive: boolean;
+  interactiveSource?: InteractiveSource;
+  box: Rect;
+  safePoint?: Point;
+  inViewport: boolean;
+  paintOrder: number;
+  occluded: boolean;
+  occludedBy?: string;
+  states: NodeStates;
+  depth: number;
+  parentRef?: string;
+  scrollable?: ScrollMetrics;
+  signature: string;
+}
+
+export interface NodeChange {
+  node: SemanticNode;
+  changes: string[];
+}
+
+export interface SnapshotDelta {
+  added: SemanticNode[];
+  changed: NodeChange[];
+  removedRefs: string[];
+  unchangedCount: number;
+}
+
+export interface SnapshotOptions {
+  full?: boolean;
+  scopeRef?: string;
+  find?: string;
+  somPath?: string;
+  includeNonInteractiveText?: boolean;
+  maxNodes?: number;
+}
+
+export interface SnapshotResult {
+  mode: 'full' | 'delta';
+  url: string;
+  title: string;
+  viewport: { width: number; height: number };
+  timestamp: number;
+  scanDurationMs: number;
+  totalDomNodes: number;
+  visibleInteractiveCount: number;
+  occludedCount: number;
+  activeModalRef?: string;
+  focusedRef?: string;
+  nodes: SemanticNode[];
+  delta?: SnapshotDelta;
+  somImagePath?: string;
+  formatted: string;
+}

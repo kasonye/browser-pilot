@@ -1,0 +1,280 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export function generateSkillMarkdown(cliCommand = 'bp'): string {
+  return `---
+name: browser-pilot
+description: 'Drive a real live browser interactively like a human QA engineer using Browser-Pilot (${cliCommand} CLI or bp_* MCP tools). Use when testing web UI flows, verifying frontend changes, debugging forms/modals/APIs, or executing end-to-end browser verification without blind trial-and-error test scripts.'
+---
+
+# Interactive Browser QA with Browser-Pilot (\`${cliCommand}\`)
+
+## Golden Rules (No Blind Trial-and-Error Scripts!)
+1. **NEVER write one-off blind Playwright/Selenium scripts to guess selectors.** Always drive a persistent live browser session interactively: \`Observe -> Act -> Verify\`.
+2. **Always act on live \`ref\` IDs (\`e1\`, \`e2\`, ...)** from the latest snapshot or action receipt. Never guess CSS/XPath selectors.
+3. **Prefer \`bp_*\` MCP tools (if connected) or \`${cliCommand}\` CLI commands** seamlessly—both connect to the same persistent local daemon.
+4. **Read the \`[Telemetry]\` & \`[Result]\` lines on every step**: Browser-Pilot automatically verifies post-action causal effects (\`NO_EFFECT\` catches silent failed clicks!) and surfaces \`HTTP 4xx/5xx\`, \`SOFT_API_ERROR\` (HTTP 200 with error JSON), and \`Console Error\`.
+5. **Use Guarded Micro-Batches (\`${cliCommand} batch\` or \`bp_act\` with \`steps[]\`) for multi-field forms**: Fill an entire form and submit in 1 turn—the built-in circuit breaker automatically halts if any unexpected modal, validation error, or API error occurs mid-batch.
+
+## Core Commands
+
+### 1. Open or Attach Session
+\`\`\`bash
+# Launch fast persistent browser session (headed by default; add --headless for background)
+${cliCommand} open http://localhost:3000 --role officer
+
+# Or attach directly to user's already-authenticated Chrome 144+ / Extension
+${cliCommand} attach --chrome
+${cliCommand} attach --ext
+\`\`\`
+
+### 2. Observe Page & Set-of-Mark Visuals
+\`\`\`bash
+# Incremental or full semantic snapshot (occluded background elements are automatically filtered)
+${cliCommand} obs --full
+${cliCommand} obs --find "Submit"
+${cliCommand} obs --som ./artifacts/som-view.webp
+\`\`\`
+
+### 3. Single Action & Guarded Micro-Batch
+\`\`\`bash
+${cliCommand} act click e12
+${cliCommand} act fill e5 "EA26110004" --submit
+${cliCommand} act select e8 "Approve"
+${cliCommand} act upload e42 ./sample.pdf
+
+# Fast multi-step form execution with automatic circuit-breaker safety:
+${cliCommand} batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
+\`\`\`
+
+### 4. Assert, Inspect API Payloads & Export Report
+\`\`\`bash
+${cliCommand} assert --visible "Saved Successfully" --no-errors
+${cliCommand} net --anomalies
+${cliCommand} net --req <reqId>
+${cliCommand} report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
+${cliCommand} close
+\`\`\`
+`;
+}
+
+export const STRICT_QA_RULE_BLOCK = `
+<!-- browser-pilot-qa-rules:start -->
+## Browser Verification & QA Rules (Browser-Pilot)
+- **Prohibit Blind Script Trial-and-Error**: Do NOT write temporary one-off Playwright/Python/Node scripts to blindly guess DOM selectors or debug UI flows.
+- **Mandatory Interactive Live Verification**: Always use \`bp\` (Browser-Pilot CLI) or \`bp_*\` MCP tools (\`bp_session\`, \`bp_observe\`, \`bp_act\`, \`bp_assert\`, \`bp_telemetry\`, \`bp_report\`) to open a persistent browser session, inspect live \`[eN]\` semantic refs, act step-by-step (or via guarded micro-batch), and verify both UI state and \`[Telemetry]\` API/Console health.
+- **Export Only After Live Verification**: Only generate \`.spec.ts\` regression scripts AFTER the exact flow has been interactively verified end-to-end in the live browser.
+<!-- browser-pilot-qa-rules:end -->
+`.trim();
+
+export interface InstallSkillsResult {
+  installedPaths: string[];
+  updatedRuleFiles: string[];
+  updatedMcpFiles: string[];
+}
+
+function resolveMcpEntryScript(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(currentDir, 'mcp.js'),
+    path.resolve(currentDir, '../../dist/mcp.js'),
+  ];
+  return (candidates.find((c) => fs.existsSync(c)) ?? candidates[0]).replace(/\\/g, '/');
+}
+
+function getCopilotDirs(): {
+  jetbrainsSkillsDir: string;
+  intellijGlobalInstructions: string;
+  intellijMcpJson: string;
+  vscodeUserMcpJson: string;
+} {
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(home, 'AppData', 'Local');
+    const roamingAppData = process.env.APPDATA ?? path.join(home, 'AppData', 'Roaming');
+    return {
+      jetbrainsSkillsDir: path.join(localAppData, 'github-copilot', 'jetbrains-skills'),
+      intellijGlobalInstructions: path.join(localAppData, 'github-copilot', 'intellij', 'global-copilot-instructions.md'),
+      intellijMcpJson: path.join(localAppData, 'github-copilot', 'intellij', 'mcp.json'),
+      vscodeUserMcpJson: path.join(roamingAppData, 'Code', 'User', 'mcp.json'),
+    };
+  }
+  if (process.platform === 'darwin') {
+    return {
+      jetbrainsSkillsDir: path.join(home, '.config', 'github-copilot', 'jetbrains-skills'),
+      intellijGlobalInstructions: path.join(home, '.config', 'github-copilot', 'intellij', 'global-copilot-instructions.md'),
+      intellijMcpJson: path.join(home, '.config', 'github-copilot', 'intellij', 'mcp.json'),
+      vscodeUserMcpJson: path.join(home, 'Library', 'Application Support', 'Code', 'User', 'mcp.json'),
+    };
+  }
+  return {
+    jetbrainsSkillsDir: path.join(home, '.config', 'github-copilot', 'jetbrains-skills'),
+    intellijGlobalInstructions: path.join(home, '.config', 'github-copilot', 'intellij', 'global-copilot-instructions.md'),
+    intellijMcpJson: path.join(home, '.config', 'github-copilot', 'intellij', 'mcp.json'),
+    vscodeUserMcpJson: path.join(home, '.config', 'Code', 'User', 'mcp.json'),
+  };
+}
+
+export function installAgentSkills(options: {
+  global?: boolean;
+  projectDir?: string;
+  withRules?: boolean;
+  withMcp?: boolean;
+  cliCommand?: string;
+}): InstallSkillsResult {
+  const skillContent = generateSkillMarkdown(options.cliCommand ?? 'bp');
+  const installedPaths: string[] = [];
+  const updatedRuleFiles: string[] = [];
+  const updatedMcpFiles: string[] = [];
+  const mcpScriptPath = resolveMcpEntryScript();
+
+  if (options.global) {
+    const home = os.homedir();
+    const copilot = getCopilotDirs();
+    const globalTargets = [
+      // GitHub Copilot (CLI / VS Code / JetBrains IntelliJ)
+      path.join(home, '.copilot', 'skills', 'browser-pilot', 'SKILL.md'),
+      path.join(copilot.jetbrainsSkillsDir, 'browser-pilot', 'SKILL.md'),
+      // Antigravity
+      path.join(home, '.gemini', 'config', 'skills', 'browser-pilot', 'SKILL.md'),
+      // Claude Code
+      path.join(home, '.claude', 'skills', 'browser-pilot', 'SKILL.md'),
+      // OpenAI Codex
+      path.join(home, '.codex', 'skills', 'browser-pilot', 'SKILL.md'),
+      // OpenCode
+      path.join(home, '.config', 'opencode', 'skills', 'browser-pilot', 'SKILL.md'),
+    ];
+
+    for (const target of globalTargets) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, skillContent, 'utf8');
+      installedPaths.push(target);
+    }
+
+    if (options.withRules) {
+      upsertRuleBlock(path.join(home, '.gemini', 'config', 'GEMINI.md'), updatedRuleFiles);
+      upsertRuleBlock(copilot.intellijGlobalInstructions, updatedRuleFiles);
+    }
+
+    if (options.withMcp) {
+      // GitHub Copilot (IntelliJ & VS Code) uses `"servers"` with `"type": "stdio"`
+      upsertJsonMcpConfig(
+        copilot.intellijMcpJson,
+        'servers',
+        { type: 'stdio', command: 'node', args: [mcpScriptPath] },
+        updatedMcpFiles
+      );
+      upsertJsonMcpConfig(
+        copilot.vscodeUserMcpJson,
+        'servers',
+        { type: 'stdio', command: 'node', args: [mcpScriptPath] },
+        updatedMcpFiles
+      );
+      // Antigravity uses `"mcpServers"`
+      upsertJsonMcpConfig(
+        path.join(home, '.gemini', 'config', 'mcp_config.json'),
+        'mcpServers',
+        { command: 'node', args: [mcpScriptPath] },
+        updatedMcpFiles
+      );
+    }
+  }
+
+  if (options.projectDir || !options.global) {
+    const projRoot = path.resolve(options.projectDir ?? process.cwd());
+    const projSkillTargets = [
+      // GitHub Copilot (VS Code & JetBrains Agent Mode)
+      path.join(projRoot, '.github', 'skills', 'browser-pilot', 'SKILL.md'),
+      // Antigravity / Open Agent Skills
+      path.join(projRoot, '.agents', 'skills', 'browser-pilot', 'SKILL.md'),
+      // Claude Code
+      path.join(projRoot, '.claude', 'skills', 'browser-pilot', 'SKILL.md'),
+    ];
+
+    for (const target of projSkillTargets) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, skillContent, 'utf8');
+      installedPaths.push(target);
+    }
+
+    if (options.withRules) {
+      upsertRuleBlock(path.join(projRoot, '.github', 'copilot-instructions.md'), updatedRuleFiles);
+      upsertRuleBlock(path.join(projRoot, 'AGENTS.md'), updatedRuleFiles);
+      upsertRuleBlock(path.join(projRoot, 'GEMINI.md'), updatedRuleFiles);
+    }
+
+    if (options.withMcp) {
+      upsertJsonMcpConfig(
+        path.join(projRoot, '.vscode', 'mcp.json'),
+        'servers',
+        { type: 'stdio', command: 'node', args: [mcpScriptPath] },
+        updatedMcpFiles
+      );
+    }
+  }
+
+  return { installedPaths, updatedRuleFiles, updatedMcpFiles };
+}
+
+function upsertJsonMcpConfig(
+  filePath: string,
+  rootKey: 'servers' | 'mcpServers',
+  serverDef: Record<string, unknown>,
+  recordList: string[]
+): void {
+  let doc: Record<string, any> = {};
+  if (fs.existsSync(filePath)) {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (raw) {
+      try {
+        doc = JSON.parse(raw);
+      } catch {
+        // Backup unparseable file rather than clobbering user config
+        fs.copyFileSync(filePath, `${filePath}.bak`);
+        doc = {};
+      }
+    }
+  }
+
+  // Respect existing root key if file already uses "servers" vs "mcpServers"
+  const effectiveKey =
+    doc.servers && typeof doc.servers === 'object'
+      ? 'servers'
+      : doc.mcpServers && typeof doc.mcpServers === 'object'
+        ? 'mcpServers'
+        : rootKey;
+
+  if (!doc[effectiveKey] || typeof doc[effectiveKey] !== 'object') {
+    doc[effectiveKey] = {};
+  }
+
+  doc[effectiveKey]['browser-pilot'] = serverDef;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+  recordList.push(filePath);
+}
+
+function upsertRuleBlock(filePath: string, recordList: string[]): void {
+  const startMarker = '<!-- browser-pilot-qa-rules:start -->';
+  const endMarker = '<!-- browser-pilot-qa-rules:end -->';
+
+  let existing = '';
+  if (fs.existsSync(filePath)) {
+    existing = fs.readFileSync(filePath, 'utf8');
+  }
+
+  let updated: string;
+  if (existing.includes(startMarker) && existing.includes(endMarker)) {
+    const startIdx = existing.indexOf(startMarker);
+    const endIdx = existing.indexOf(endMarker) + endMarker.length;
+    updated = existing.slice(0, startIdx) + STRICT_QA_RULE_BLOCK + existing.slice(endIdx);
+  } else {
+    updated = existing.trim() ? `${existing.trim()}\n\n${STRICT_QA_RULE_BLOCK}\n` : `${STRICT_QA_RULE_BLOCK}\n`;
+  }
+
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, updated, 'utf8');
+  recordList.push(filePath);
+}

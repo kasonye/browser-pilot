@@ -1,0 +1,15 @@
+export { ActionActuator } from './actuation/actuator.js';
+export { GuardedBatchRunner } from './actuation/batch-runner.js';
+export { TrajectoryReporter } from './causal/reporter.js';
+export { TelemetryMonitor } from './causal/telemetry.js';
+export { attachExistingBrowser } from './cdp/connector.js';
+export { discoverBrowserBinary, launchManagedBrowser } from './cdp/launcher.js';
+export { CdpMultiplexer, CdpSession } from './cdp/multiplexer.js';
+export { PipeTransport, WebSocketTransport } from './cdp/transport.js';
+export { DaemonClient } from './daemon/client.js';
+export { DaemonServer, getDefaultDaemonEndpoint } from './daemon/server.js';
+export { BrowserSession } from './daemon/session.js';
+export { PerceptionEngine } from './perception/fusion.js';
+export { BpError, type BpErrorCode } from './protocol/errors.js';
+export type * from './protocol/ipc.js';
+export type * from './protocol/snapshot.js';

@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.browser-pilot/
+reports/
+*.log
+*.tsbuildinfo

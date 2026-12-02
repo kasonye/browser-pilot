@@ -1,0 +1,297 @@
+import http from 'node:http';
+
+const ARENA_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Browser-Pilot Torture Arena</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 16px; background: #f8fafc; color: #0f172a; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .panel { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; }
+    h2 { margin: 0 0 8px; font-size: 15px; }
+    .btn { padding: 6px 12px; border-radius: 4px; border: 1px solid #64748b; background: #e2e8f0; cursor: pointer; margin-right: 6px; }
+    .react-div-btn { display: inline-block; padding: 8px 14px; background: #dbeafe; border: 1px solid #3b82f6; border-radius: 4px; user-select: none; }
+    /* Modal & Backdrop */
+    #modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); z-index: 1000; align-items: center; justify-content: center; }
+    #modal-backdrop.open { display: flex; }
+    .modal-box { background: #fff; padding: 20px; border-radius: 8px; width: 420px; position: relative; z-index: 1001; }
+    /* Partially occluded button: dead-center covered by a blocking badge */
+    .partial-wrap { position: relative; display: inline-block; }
+    #partial-confirm-btn { width: 160px; height: 48px; background: #10b981; color: #fff; border: none; border-radius: 6px; font-weight: 700; }
+    .center-blocker { position: absolute; left: 60px; top: 14px; width: 40px; height: 20px; background: #f43f5e; color: #fff; font-size: 10px; display: flex; align-items: center; justify-content: center; z-index: 1005; }
+    /* Scrollable container */
+    #scroll-box { height: 120px; overflow-y: auto; border: 1px solid #94a3b8; padding: 8px; }
+    .spacer { height: 420px; background: linear-gradient(#f1f5f9, #e2e8f0); display: flex; align-items: flex-start; padding: 6px; font-size: 12px; }
+    /* Custom Dropzone */
+    #custom-dropzone { border: 2px dashed #6366f1; padding: 14px; border-radius: 6px; text-align: center; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Browser-Pilot Torture Test Arena <small id="sse-counter">SSE: 0</small></h1>
+
+  <div class="grid">
+    <!-- 1. Non-ARIA React Fiber <div onClick> + Controlled _valueTracker Input -->
+    <section class="panel">
+      <h2>1. React Fiber &amp; _valueTracker Trap</h2>
+      <div id="react-fiber-div">Quick Approve Case</div>
+      <span id="react-fiber-result">idle</span>
+      <div style="margin-top: 10px;">
+        <label for="controlled-input">Case Reference</label>
+        <input id="controlled-input" type="text" placeholder="Enter Ref No" />
+        <select id="priority-select">
+          <option value="low">Low Priority</option>
+          <option value="high">High Priority</option>
+          <option value="urgent">Urgent Priority</option>
+        </select>
+        <button id="submit-controlled-btn" class="btn">Submit Controlled</button>
+        <div id="controlled-output">none</div>
+      </div>
+    </section>
+
+    <!-- 2. Occlusion Modal & Partial Center Occlusion -->
+    <section class="panel">
+      <h2>2. Z-Index Modal &amp; Partial Occlusion</h2>
+      <button id="bg-victim-btn" class="btn" onclick="document.getElementById('bg-status').textContent='CLICKED_THROUGH_MODAL'">Background Action</button>
+      <button id="open-modal-btn" class="btn">Open Security Modal</button>
+      <span id="bg-status">safe</span>
+    </section>
+
+    <!-- 3. Hydration Lag Auto-Retry & Dead Silent No-Op Trap -->
+    <section class="panel">
+      <h2>3. Causal Verification Traps</h2>
+      <button id="hydrating-btn" class="btn">Hydrating Save</button>
+      <button id="dead-noop-btn" class="btn">Broken Ghost Button</button>
+      <span id="causal-status">waiting</span>
+    </section>
+
+    <!-- 4. HTTP 200 Soft API Error & Real API Success -->
+    <section class="panel">
+      <h2>4. Full-Stack API Telemetry</h2>
+      <button id="soft-error-btn" class="btn">Save Restricted Record</button>
+      <button id="valid-api-btn" class="btn">Ping Healthy API</button>
+      <span id="api-ui-status">ready</span>
+    </section>
+
+    <!-- 5. Nested Scroll Container -->
+    <section class="panel">
+      <h2>5. Nested Scroll Container</h2>
+      <div id="scroll-box">
+        <div class="spacer">Scroll down inside container to reveal Row #499...</div>
+        <button id="deep-scroll-btn" class="btn" onclick="this.textContent='Row #499 Activated'">Activate Row #499</button>
+      </div>
+    </section>
+
+    <!-- 6. Rich-Text Same-Origin Iframe & Custom Dropzone Upload -->
+    <section class="panel">
+      <h2>6. Rich-Text Iframe &amp; Dropzone Upload</h2>
+      <iframe id="tinymce-mock" style="width:100%;height:70px;border:1px solid #94a3b8;"></iframe>
+      <div id="custom-dropzone" role="button" aria-label="Attachment Dropzone">Drop Case PDF Here</div>
+      <div id="upload-result">no-file</div>
+    </section>
+  </div>
+
+  <!-- Modal Overlay -->
+  <div id="modal-backdrop">
+    <div class="modal-box" role="dialog" aria-label="Security Confirmation">
+      <h3>Security Confirmation</h3>
+      <p>Center of confirm button is blocked by badge; safe-point solver must click quadrant!</p>
+      <div class="partial-wrap">
+        <button id="partial-confirm-btn">Confirm Clearance</button>
+        <div class="center-blocker" onclick="event.stopPropagation();">BADGE</div>
+      </div>
+      <button id="close-modal-btn" class="btn" style="margin-left:10px;">Cancel Modal</button>
+    </div>
+  </div>
+
+  <script>
+    // 1. Persistent SSE Stream (breaks naive networkidle!)
+    const es = new EventSource('/api/sse');
+    es.onmessage = (e) => {
+      // Update title attribute silently or counter without noisy mutations
+      window.__lastSse = e.data;
+    };
+
+    // 2. Attach simulated React __reactProps$ onto plain <div> with NO role & NO cursor:pointer!
+    const fiberDiv = document.getElementById('react-fiber-div');
+    fiberDiv['__reactProps$99x'] = {
+      label: 'Quick Approve Case',
+      onClick: () => {
+        document.getElementById('react-fiber-result').textContent = 'APPROVED_VIA_FIBER';
+      }
+    };
+    fiberDiv.addEventListener('click', () => fiberDiv['__reactProps$99x'].onClick());
+
+    // 3. Simulate React _valueTracker Controlled Input Trap!
+    // If automation mutates input.value WITHOUT resetting _valueTracker, internalControlledValue stays empty!
+    const ctrlInput = document.getElementById('controlled-input');
+    let internalTrackerVal = '';
+    let reactControlledState = '';
+    ctrlInput._valueTracker = {
+      getValue() { return internalTrackerVal; },
+      setValue(v) { internalTrackerVal = String(v); }
+    };
+    ctrlInput.addEventListener('input', () => {
+      if (ctrlInput.value !== internalTrackerVal) {
+        internalTrackerVal = ctrlInput.value;
+        reactControlledState = ctrlInput.value;
+      }
+    });
+    document.getElementById('submit-controlled-btn').addEventListener('click', () => {
+      const prio = document.getElementById('priority-select').value;
+      if (!reactControlledState) {
+        // Trigger unexpected validation modal to also test Guarded Batch Circuit Breaker!
+        document.getElementById('modal-backdrop').classList.add('open');
+        document.getElementById('controlled-output').textContent = 'VALIDATION_BLOCKED';
+        return;
+      }
+      document.getElementById('controlled-output').textContent = 'SUBMITTED:' + reactControlledState + ':' + prio;
+    });
+
+    // 4. Modal & Partial Occlusion handlers
+    document.getElementById('open-modal-btn').addEventListener('click', () => {
+      document.getElementById('modal-backdrop').classList.add('open');
+    });
+    document.getElementById('close-modal-btn').addEventListener('click', () => {
+      document.getElementById('modal-backdrop').classList.remove('open');
+    });
+    document.getElementById('partial-confirm-btn').addEventListener('click', () => {
+      document.getElementById('bg-status').textContent = 'MODAL_CONFIRMED_SAFELY';
+      document.getElementById('modal-backdrop').classList.remove('open');
+    });
+
+    // 5. Hydration Lag Button: ignores first click, activates 40ms after first click attempt!
+    let hydrated = false;
+    const hydBtn = document.getElementById('hydrating-btn');
+    hydBtn.addEventListener('mousedown', () => {
+      if (!hydrated) {
+        setTimeout(() => { hydrated = true; }, 35);
+      }
+    });
+    hydBtn.addEventListener('click', () => {
+      if (!hydrated) return; // First click silently drops!
+      document.getElementById('causal-status').textContent = 'HYDRATED_SAVED_OK';
+    });
+
+    // Dead Ghost Button: intentionally does nothing at all!
+    document.getElementById('dead-noop-btn').addEventListener('click', () => {
+      // Buggy handler: complete no-op
+    });
+
+    // 6. Soft API Error (HTTP 200 with code: 5001, success: false)
+    document.getElementById('soft-error-btn').addEventListener('click', async () => {
+      document.getElementById('api-ui-status').textContent = 'requesting...';
+      const r = await fetch('/api/save-restricted', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ caseId: 'EA26110004' })
+      });
+      const data = await r.json();
+      document.getElementById('api-ui-status').textContent = 'done:' + data.code;
+    });
+
+    document.getElementById('valid-api-btn').addEventListener('click', async () => {
+      const r = await fetch('/api/healthy');
+      const data = await r.json();
+      document.getElementById('api-ui-status').textContent = 'healthy:' + data.data;
+    });
+
+    // 7. Rich-Text Same-Origin Iframe Setup
+    const ifr = document.getElementById('tinymce-mock');
+    ifr.contentDocument.open();
+    ifr.contentDocument.write('<!DOCTYPE html><html><body style="margin:6px;"><div id="rte-body" contenteditable="true" role="textbox" aria-label="Case Memo Editor">Initial memo</div></body></html>');
+    ifr.contentDocument.close();
+
+    // 8. Custom Drag-and-Drop Dropzone
+    const dz = document.getElementById('custom-dropzone');
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length > 0) {
+        document.getElementById('upload-result').textContent = 'UPLOADED:' + files[0].name + ':' + files[0].size;
+      }
+    });
+  </script>
+</body>
+</html>`;
+
+export interface ArenaServer {
+  url: string;
+  port: number;
+  close: () => Promise<void>;
+}
+
+export async function startArenaServer(): Promise<ArenaServer> {
+  const sseClients = new Set<http.ServerResponse>();
+
+  const server = http.createServer((req, res) => {
+    const u = req.url ?? '/';
+
+    if (u === '/' || u.startsWith('/?')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(ARENA_HTML);
+      return;
+    }
+
+    if (u === '/api/sse') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write('data: connected\n\n');
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    if (u === '/api/save-restricted') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            code: 5001,
+            success: false,
+            message: 'Insufficient Officer Clearance for Restricted Case',
+          })
+        );
+      }, 25);
+      return;
+    }
+
+    if (u === '/api/healthy') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, success: true, data: 'pong' }));
+      }, 20);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  const interval = setInterval(() => {
+    for (const c of sseClients) {
+      c.write(`data: tick-${Date.now()}\n\n`);
+    }
+  }, 250);
+  interval.unref();
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  const addr = server.address() as { port: number };
+  return {
+    port: addr.port,
+    url: `http://127.0.0.1:${addr.port}`,
+    close: async () => {
+      clearInterval(interval);
+      for (const c of sseClients) c.end();
+      sseClients.clear();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}

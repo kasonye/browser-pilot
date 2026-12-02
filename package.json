@@ -1,0 +1,43 @@
+{
+  "name": "browser-pilot",
+  "version": "0.1.0",
+  "description": "Ultra-fast, high-accuracy native CDP interactive browser testing engine for AI agents",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kasonye/browser-pilot.git"
+  },
+  "keywords": [
+    "cdp",
+    "browser-automation",
+    "mcp",
+    "ai-agent",
+    "qa-testing",
+    "github-copilot",
+    "claude-code"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "bin": {
+    "bp": "./dist/cli.js",
+    "bp-mcp": "./dist/mcp.js"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:arena": "vitest run tests/arena/benchmark.test.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.19",
+    "@types/ws": "^8.5.14",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.9"
+  }
+}
