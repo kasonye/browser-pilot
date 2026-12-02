@@ -53,6 +53,7 @@ export class BrowserSession {
   private readonly downloadDir: string;
   private readonly cleanupFn: () => Promise<void>;
   private readonly viewport?: { width: number; height: number };
+  private readonly applyViewportEmulation: boolean;
   private closed = false;
 
   private constructor(params: {
@@ -62,6 +63,7 @@ export class BrowserSession {
     mux: CdpMultiplexer;
     cleanupFn: () => Promise<void>;
     viewport?: { width: number; height: number };
+    applyViewportEmulation?: boolean;
     softErrorRules?: SessionOpenParams['softErrorRules'];
   }) {
     this.id = params.id;
@@ -70,6 +72,7 @@ export class BrowserSession {
     this.mux = params.mux;
     this.cleanupFn = params.cleanupFn;
     this.viewport = params.viewport;
+    this.applyViewportEmulation = Boolean(params.applyViewportEmulation);
     this.downloadDir = path.join(os.homedir(), '.browser-pilot', 'downloads', params.id);
     fs.mkdirSync(this.downloadDir, { recursive: true });
 
@@ -86,6 +89,9 @@ export class BrowserSession {
         if (tType === 'page' && !this.activePageSession) {
           this.activePageSession = sub;
         }
+      } else {
+        // Immediately unpause service_worker / worker / other targets if auto-attached
+        sub.send('Runtime.runIfWaitingForDebugger').catch(() => {});
       }
     });
 
@@ -100,7 +106,9 @@ export class BrowserSession {
   static async launch(params: SessionOpenParams = {}): Promise<BrowserSession> {
     const id = params.sessionId ?? params.role ?? 'default';
     const role = params.role ?? id;
-    const viewport = params.viewport ?? { width: 1440, height: 900 };
+    const explicitViewport = params.viewport !== undefined;
+    const isHeadless = Boolean(params.headless);
+    const viewport = params.viewport ?? (isHeadless ? { width: 1440, height: 900 } : undefined);
     const launched = await launchManagedBrowser({ ...params, sessionId: id, role, viewport });
 
     const session = new BrowserSession({
@@ -110,6 +118,9 @@ export class BrowserSession {
       mux: launched.mux,
       cleanupFn: launched.close,
       viewport,
+      // Only override device metrics in headless mode or when caller explicitly specifies a custom viewport.
+      // Never distort native responsive window dimensions or trigger InspectorOverlay in normal headed mode!
+      applyViewportEmulation: isHeadless || explicitViewport,
       softErrorRules: params.softErrorRules,
     });
 
@@ -219,51 +230,65 @@ export class BrowserSession {
 
     const isPage = sub.targetInfo?.type === 'page';
 
-    await Promise.all([
-      sub.send('Page.enable').catch(() => {}),
-      sub.send('DOM.enable').catch(() => {}),
-      sub.send('Runtime.enable').catch(() => {}),
-      sub.send('Network.enable', { maxPostDataSize: 65536 }).catch(() => {}),
-      sub.send('Accessibility.enable').catch(() => {}),
-    ]);
+    // Defensive guard: if Debugger ever pauses (e.g. accidental `debugger;` statement in app code),
+    // immediately resume so the renderer never freezes with Chromium's yellow InspectorOverlay!
+    sub.on('Debugger.paused', () => {
+      sub.send('Debugger.resume').catch(() => {});
+    });
 
-    if (isPage) {
-      // Enable autoAttach on the page session too so nested OOP iframes flatten onto our multiplexer!
-      await sub
-        .send('Target.setAutoAttach', {
-          autoAttach: true,
-          waitForDebuggerOnStart: false,
-          flatten: true,
-        })
-        .catch(() => {});
+    try {
+      await Promise.all([
+        sub.send('Page.enable').catch(() => {}),
+        sub.send('DOM.enable').catch(() => {}),
+        sub.send('Runtime.enable').catch(() => {}),
+        sub.send('Network.enable', { maxPostDataSize: 65536 }).catch(() => {}),
+        sub.send('Accessibility.enable').catch(() => {}),
+      ]);
 
-      if (this.mode === 'managed' && this.viewport) {
+      if (isPage) {
+        // Enable autoAttach ONLY for child OOP iframes on page sessions (filter out workers/popups already handled at root)
         await sub
-          .send('Emulation.setDeviceMetricsOverride', {
-            width: this.viewport.width,
-            height: this.viewport.height,
-            deviceScaleFactor: 1,
-            mobile: false,
+          .send('Target.setAutoAttach', {
+            autoAttach: true,
+            waitForDebuggerOnStart: false,
+            flatten: true,
+            filter: [{ type: 'iframe', exclude: false }, { exclude: true }],
+          })
+          .catch(() => {});
+
+        if (this.mode === 'managed' && this.applyViewportEmulation && this.viewport) {
+          await sub
+            .send('Emulation.setDeviceMetricsOverride', {
+              width: this.viewport.width,
+              height: this.viewport.height,
+              deviceScaleFactor: 1,
+              mobile: false,
+            })
+            .catch(() => {});
+        } else {
+          await sub.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+        }
+      }
+
+      if (INPAGE_BUNDLE_SOURCE) {
+        await sub
+          .send('Page.addScriptToEvaluateOnNewDocument', {
+            source: INPAGE_BUNDLE_SOURCE,
+          })
+          .catch(() => {});
+        await sub
+          .send('Runtime.evaluate', {
+            expression: INPAGE_BUNDLE_SOURCE,
+            awaitPromise: false,
           })
           .catch(() => {});
       }
-    }
 
-    if (INPAGE_BUNDLE_SOURCE) {
-      await sub
-        .send('Page.addScriptToEvaluateOnNewDocument', {
-          source: INPAGE_BUNDLE_SOURCE,
-        })
-        .catch(() => {});
-      await sub
-        .send('Runtime.evaluate', {
-          expression: INPAGE_BUNDLE_SOURCE,
-          awaitPromise: false,
-        })
-        .catch(() => {});
+      this.telemetry.attachSession(sub, isPage ? this.downloadDir : undefined);
+    } finally {
+      // Always unpause target if Chromium placed it in waitingForDebugger state (e.g. window.open popups!)
+      await sub.send('Runtime.runIfWaitingForDebugger').catch(() => {});
     }
-
-    this.telemetry.attachSession(sub, isPage ? this.downloadDir : undefined);
   }
 
   getActivePage(): CdpSession {
@@ -288,7 +313,35 @@ export class BrowserSession {
   async act(cmd: ActionCommand, recordScreenshot = false): Promise<ActionReceipt> {
     const page = this.getActivePage();
     await this.initializeTargetSession(page);
+    const tabsBefore = new Set(
+      this.mux.getPageSessions().map((p) => p.targetInfo?.targetId).filter(Boolean)
+    );
+
     const receipt = await this.actuator.execute(page, cmd);
+
+    // Detect if action opened a new popup tab (e.g. window.open Preview) and surface it in formatted receipt!
+    const newPopupTabs = this.mux
+      .getPageSessions()
+      .map((p, idx) => ({ idx, info: p.targetInfo }))
+      .filter((item) => item.info?.targetId && !tabsBefore.has(item.info.targetId));
+
+    if (newPopupTabs.length > 0) {
+      if (!receipt.causal.signals.includes('url_changed')) {
+        receipt.causal.signals.push('url_changed');
+      }
+      receipt.causal.verified = true;
+      if (receipt.status === 'NO_EFFECT') {
+        receipt.status = 'OK';
+        receipt.ok = true;
+      }
+      const popupLines = newPopupTabs
+        .map(
+          (p) =>
+            `[Popup Tab Opened] index=${p.idx} | "${p.info?.title || 'Loading...'}" | ${p.info?.url || 'about:blank'} (use switch_tab to inspect)`
+        )
+        .join('\n');
+      receipt.formatted = `${popupLines}\n${receipt.formatted}`;
+    }
 
     let shotB64: string | undefined;
     if (recordScreenshot || !receipt.ok) {

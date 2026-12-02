@@ -119,6 +119,7 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
     '--remote-debugging-pipe',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-infobars',
     '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
@@ -127,12 +128,19 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
     '--disable-popup-blocking',
     '--disable-prompt-on-repost',
     '--disable-sync',
+    '--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion',
+    '--unsafely-disable-devtools-self-xss-warnings',
+    '--edge-skip-compat-layer-relaunch',
+    '--do-not-de-elevate',
     '--password-store=basic',
-    `--window-size=${width},${height}`,
   ];
 
   if (options.headless) {
-    args.push('--headless=new', '--hide-scrollbars');
+    args.push('--headless=new', '--hide-scrollbars', `--window-size=${width},${height}`);
+  } else if (options.viewport) {
+    args.push(`--window-size=${width},${height}`);
+  } else {
+    args.push('--start-maximized');
   }
 
   args.push('about:blank');

@@ -85,10 +85,12 @@ const ARENA_HTML = `<!DOCTYPE html>
 
     <!-- 6. Rich-Text Same-Origin Iframe & Custom Dropzone Upload -->
     <section class="panel">
-      <h2>6. Rich-Text Iframe &amp; Dropzone Upload</h2>
+      <h2>6. Rich-Text Iframe, Dropzone &amp; Popup Preview</h2>
       <iframe id="tinymce-mock" style="width:100%;height:70px;border:1px solid #94a3b8;"></iframe>
       <div id="custom-dropzone" role="button" aria-label="Attachment Dropzone">Drop Case PDF Here</div>
       <div id="upload-result">no-file</div>
+      <button id="popup-preview-btn" class="btn" style="margin-top:8px;">Preview Letter Popup</button>
+      <span id="popup-opener-status">idle</span>
     </section>
   </div>
 
@@ -212,6 +214,22 @@ const ARENA_HTML = `<!DOCTYPE html>
         document.getElementById('upload-result').textContent = 'UPLOADED:' + files[0].name + ':' + files[0].size;
       }
     });
+
+    // 9. Synchronous shared-renderer window.open + async API + popup.location.replace (WFCS Prepare Letter pattern)
+    document.getElementById('popup-preview-btn').addEventListener('click', async () => {
+      const popup = window.open('/preview-popup?preparing=1', '_blank');
+      if (!popup) {
+        document.getElementById('popup-opener-status').textContent = 'POPUP_BLOCKED';
+        return;
+      }
+      document.getElementById('popup-opener-status').textContent = 'PREPARING';
+      const r = await fetch('/api/healthy');
+      const d = await r.json();
+      if (!popup.closed) {
+        popup.location.replace('/preview-popup?ready=' + d.data);
+        document.getElementById('popup-opener-status').textContent = 'PREVIEW_OPENED:' + d.data;
+      }
+    });
   </script>
 </body>
 </html>`;
@@ -231,6 +249,18 @@ export async function startArenaServer(): Promise<ArenaServer> {
     if (u === '/' || u.startsWith('/?')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(ARENA_HTML);
+      return;
+    }
+
+    if (u.startsWith('/preview-popup')) {
+      const parsed = new URL(u, 'http://127.0.0.1');
+      const ready = parsed.searchParams.get('ready');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        `<!DOCTYPE html><html><head><title>${ready ? 'Letter Preview Ready' : 'Preparing Preview...'}</title></head><body><h1>${
+          ready ? `Letter Preview Ready: ${ready}` : 'Preparing letter preview...'
+        }</h1></body></html>`
+      );
       return;
     }
 

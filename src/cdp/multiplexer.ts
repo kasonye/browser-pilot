@@ -105,7 +105,9 @@ export class CdpMultiplexer extends EventEmitter {
       // Maintain attached sessions registry automatically
       if (msg.method === 'Target.attachedToTarget' && params.sessionId) {
         const sub = this.getOrCreateSession(params.sessionId, params.targetInfo);
-        this.emit('targetAttached', sub);
+        // Always release any newly attached target immediately so shared-renderer opener pages never pause
+        sub.send('Runtime.runIfWaitingForDebugger').catch(() => {});
+        this.emit('targetAttached', sub, Boolean(params.waitingForDebugger));
       } else if (msg.method === 'Target.detachedFromTarget' && params.sessionId) {
         const existing = this.sessions.get(params.sessionId);
         if (existing) {
