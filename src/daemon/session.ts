@@ -5,6 +5,7 @@ import { ActionActuator } from '../actuation/actuator.js';
 import { GuardedBatchRunner } from '../actuation/batch-runner.js';
 import { TrajectoryReporter } from '../causal/reporter.js';
 import { TelemetryMonitor } from '../causal/telemetry.js';
+import { launchManagedFirefox } from '../bidi/firefox-launcher.js';
 import { attachExistingBrowser } from '../cdp/connector.js';
 import { launchManagedBrowser } from '../cdp/launcher.js';
 import type { CdpMultiplexer, CdpSession } from '../cdp/multiplexer.js';
@@ -115,7 +116,10 @@ export class BrowserSession {
     const explicitViewport = params.viewport !== undefined;
     const isHeadless = Boolean(params.headless);
     const viewport = params.viewport ?? (isHeadless ? { width: 1440, height: 900 } : undefined);
-    const launched = await launchManagedBrowser({ ...params, sessionId: id, role, viewport });
+    const launched =
+      params.browserChannel === 'firefox'
+        ? await launchManagedFirefox({ ...params, sessionId: id, role, viewport })
+        : await launchManagedBrowser({ ...params, sessionId: id, role, viewport });
 
     const session = new BrowserSession({
       id,

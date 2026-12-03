@@ -151,7 +151,7 @@ export interface SessionOpenParams {
   url?: string;
   role?: string;
   headless?: boolean;
-  browserChannel?: 'chrome' | 'msedge' | 'chromium';
+  browserChannel?: 'chrome' | 'msedge' | 'chromium' | 'firefox';
   executablePath?: string;
   viewport?: { width: number; height: number };
   softErrorRules?: SoftErrorRuleConfig;
@@ -159,7 +159,7 @@ export interface SessionOpenParams {
 
 export interface SessionAttachParams {
   sessionId?: string;
-  mode: 'chrome-auto' | 'cdp-url' | 'extension';
+  mode: 'chrome-auto' | 'cdp-url' | 'extension' | 'firefox-bidi';
   cdpUrl?: string;
   targetUrlFilter?: string;
   softErrorRules?: SoftErrorRuleConfig;

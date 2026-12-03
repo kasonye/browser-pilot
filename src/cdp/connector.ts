@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { FirefoxBiDiBridgeTransport } from '../bidi/bidi-bridge.js';
 import { BpError } from '../protocol/errors.js';
 import type { SessionAttachParams } from '../protocol/ipc.js';
 import { CdpMultiplexer } from './multiplexer.js';
@@ -97,6 +98,22 @@ export async function attachExistingBrowser(
   params: SessionAttachParams,
   extensionRelayWsUrl?: string
 ): Promise<AttachedBrowser> {
+  if (
+    params.mode === 'firefox-bidi' ||
+    (params.mode === 'cdp-url' && params.cdpUrl?.replace(/\/+$/, '').endsWith('/session'))
+  ) {
+    const bidiUrl = params.cdpUrl ?? 'ws://127.0.0.1:9222/session';
+    const bidiTransport = await FirefoxBiDiBridgeTransport.connect(bidiUrl);
+    const mux = new CdpMultiplexer(bidiTransport);
+    return {
+      mux,
+      wsUrl: bidiUrl,
+      detach: async () => {
+        await mux.close();
+      },
+    };
+  }
+
   let wsUrl: string;
 
   if (params.mode === 'extension') {

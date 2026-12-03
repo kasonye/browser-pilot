@@ -1,5 +1,7 @@
 export { ActionActuator } from './actuation/actuator.js';
 export { GuardedBatchRunner } from './actuation/batch-runner.js';
+export { deserializeBiDiValue, FirefoxBiDiBridgeTransport } from './bidi/bidi-bridge.js';
+export { discoverFirefoxBinary, launchManagedFirefox } from './bidi/firefox-launcher.js';
 export { TrajectoryReporter } from './causal/reporter.js';
 export { TelemetryMonitor } from './causal/telemetry.js';
 export { attachExistingBrowser } from './cdp/connector.js';

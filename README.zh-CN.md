@@ -2,12 +2,12 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 20.19](https://img.shields.io/badge/Node.js-%3E%3D20.19-339933.svg)](https://nodejs.org/)
-[![TypeScript 5.7](https://img.shields.io/badge/TypeScript-5.7-3178C6.svg)](https://www.typescriptlang.org/)
+[![Dual Protocol: CDP + WebDriver BiDi](https://img.shields.io/badge/Engines-Chromium%20CDP%20%7C%20Firefox%20BiDi-FF7139.svg)](./README.zh-CN.md)
 [![MCP Compatible](https://img.shields.io/badge/MCP-2025--03--26-059669.svg)](https://modelcontextprotocol.io/)
 
 **[English](./README.md)** | **[简体中文](./README.zh-CN.md)**
 
-**Browser-Pilot (`bp`)** 是一套原生构建于 **Chrome DevTools Protocol (CDP)** 之上的极速、高准确率、**零内置大模型绑定**的交互式浏览器自动化与 QA 验证引擎。
+**Browser-Pilot (`bp`)** 是一套原生构建于 **Chromium CDP** 与 **Firefox W3C WebDriver BiDi** 双协议之上的极速、高准确率、**零内置大模型绑定、零第三方驱动依赖（无需 Playwright / Puppeteer / geckodriver）**的交互式浏览器自动化与 QA 验证引擎。
 
 它专为 **GitHub Copilot**、**Claude Code**、**OpenAI Codex**、**OpenCode**、**Cursor**、**Antigravity** 等外部 AI 编程智能体提供通用浏览器手眼底座——彻底取代脆弱低效的*“盲写测试脚本 $\rightarrow$ 选择器报错崩溃 $\rightarrow$ 修改脚本 $\rightarrow$ 从头重跑”*死循环，实现像真人测试工程师一样的 **`观察 (Observe) -> 单步/微批执行 (Act) -> 全栈因果核验 (Verify)`** 实时闭环。
 
@@ -46,9 +46,10 @@ Browser-Pilot 从底层协议与页面微内核层面一次性解决了上述问
         真实浏览器内核 (--remote-debugging-pipe 裸管道 | Chrome 144+ 直连 | MV3 扩展桥)
 ```
 
-### 1. 零 Playwright 依赖的原生 CDP 管道多路复用器
-- 托管模式采用 Chromium `--remote-debugging-pipe`（`stdio[3]/stdio[4]` NUL 分隔裸流通信），绕过中间驱动转发与 TCP 协议栈开销；守护进程采用 Windows Named Pipe / Unix Domain Socket，本地 IPC 往返 `< 2ms`。
-- 原生扁平化管理多标签页、跨域嵌套 `iframe` 以及同源 `window.open` 弹出预览窗（自动释放子目标 `waitingForDebugger` 锁，杜绝父子共享渲染线程互锁卡死）。
+### 1. 原生双协议多路复用器（Chromium CDP + Firefox W3C WebDriver BiDi）
+- **Chromium 全家族（Chrome、Edge、Brave、Chromium）**：采用 `--remote-debugging-pipe`（`stdio[3]/stdio[4]` NUL 裸流）直连，绕过中间驱动转发开销，并自动释放同源 `window.open` 子窗口调试锁。
+- **Mozilla Firefox（v129+ / v141+ Gecko 火狐内核）**：通过 `--channel firefox` 原生直连 Firefox 内置的 **W3C WebDriver BiDi** 双向 WebSocket 引擎（**零 `geckodriver` 依赖**），包括通过 `network.addDataCollector` 实现与 Chrome 一致的 HTTP 200 JSON 业务软报错嗅探。
+- 守护进程采用 Windows Named Pipe / Unix Domain Socket，本地 IPC 往返 `< 2ms`。
 
 ### 2. 四维渲染融合感知、大表格智能折叠 + 增量结构 Diff
 - 单次并行拉取 `DOMSnapshot`（含真实绘制层序 `paintOrders`）+ `AXTree` + 页面常驻探针（穿透提取无 ARIA 语义的 React `__reactProps$`、Vue 事件绑定与 `contenteditable` 富文本）+ 可选 **Set-of-Mark (`[e12]`)** 防重叠高清视觉锚点截图。
@@ -172,9 +173,9 @@ bp install-skills --project . --with-rules --with-mcp
 ## CLI 命令参考（`bp`）
 
 ```bash
-# 1. 会话与多标签管理
-bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium]
-bp attach [--chrome | --ext | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
+# 1. 会话与多标签管理 (支持 Chrome / Edge / Chromium / Firefox)
+bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
+bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
 bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
 bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
 bp sessions | bp close [-s <session>] [--all] | bp daemon-stop

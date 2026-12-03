@@ -22,8 +22,13 @@ const TOOLS_DEFINITION = [
         sessionId: { type: 'string', description: 'Session identifier (default: "default")' },
         url: { type: 'string', description: 'Initial URL for open or new_tab' },
         role: { type: 'string', description: 'Persistent profile role name (e.g. "admin", "reviewer")' },
+        channel: {
+          type: 'string',
+          enum: ['chrome', 'msedge', 'chromium', 'firefox'],
+          description: 'Browser engine channel (Chromium CDP or native Firefox WebDriver BiDi)',
+        },
         headless: { type: 'boolean', description: 'Run headless (default false so user can watch live)' },
-        attachMode: { type: 'string', enum: ['chrome-auto', 'extension', 'cdp-url'] },
+        attachMode: { type: 'string', enum: ['chrome-auto', 'extension', 'cdp-url', 'firefox-bidi'] },
         cdpUrl: { type: 'string' },
         tabTarget: { type: 'string', description: 'Tab index or URL substring for switch_tab' },
         stateFile: { type: 'string', description: 'Path to auth state JSON file' },
@@ -165,7 +170,13 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
         case 'open': {
           const r = await client.call(
             'session.open',
-            { sessionId: sid, url: args.url, role: args.role, headless: args.headless },
+            {
+              sessionId: sid,
+              url: args.url,
+              role: args.role,
+              headless: args.headless,
+              browserChannel: args.channel,
+            },
             sid
           );
           return { text: `[Session "${r.sessionId}"] ${r.reused ? 'Reused' : 'Opened'}\n${r.snapshot.formatted}` };
@@ -294,7 +305,7 @@ async function handleJsonRpcMessage(msg: any): Promise<void> {
           result: {
             protocolVersion: clientProto,
             capabilities: { tools: {} },
-            serverInfo: { name: 'browser-pilot', version: '0.2.0' },
+            serverInfo: { name: 'browser-pilot', version: '0.3.0' },
           },
         });
         return;

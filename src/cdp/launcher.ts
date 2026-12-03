@@ -105,7 +105,11 @@ export function discoverBrowserBinary(
  * Spawns a managed Chromium browser connected via zero-overhead OS pipes (--remote-debugging-pipe).
  */
 export async function launchManagedBrowser(options: SessionOpenParams): Promise<LaunchedBrowser> {
-  const executablePath = discoverBrowserBinary(options.browserChannel ?? 'chrome', options.executablePath);
+  const ch =
+    options.browserChannel && options.browserChannel !== 'firefox'
+      ? options.browserChannel
+      : 'chrome';
+  const executablePath = discoverBrowserBinary(ch, options.executablePath);
   const baseProfileRoot = path.join(os.homedir(), '.browser-pilot', 'profiles');
   const safeRole = (options.role ?? options.sessionId ?? 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
   const userDataDir = path.join(baseProfileRoot, safeRole);

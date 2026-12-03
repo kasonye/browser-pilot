@@ -2,12 +2,12 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 20.19](https://img.shields.io/badge/Node.js-%3E%3D20.19-339933.svg)](https://nodejs.org/)
-[![TypeScript 5.7](https://img.shields.io/badge/TypeScript-5.7-3178C6.svg)](https://www.typescriptlang.org/)
+[![Dual Protocol: CDP + WebDriver BiDi](https://img.shields.io/badge/Engines-Chromium%20CDP%20%7C%20Firefox%20BiDi-FF7139.svg)](./README.md)
 [![MCP Compatible](https://img.shields.io/badge/MCP-2025--03--26-059669.svg)](https://modelcontextprotocol.io/)
 
 **[English](./README.md)** | **[简体中文](./README.zh-CN.md)**
 
-**Browser-Pilot (`bp`)** is an ultra-fast, high-accuracy, **zero-LLM-lock-in** interactive browser automation and QA verification engine built directly on the **Chrome DevTools Protocol (CDP)**.
+**Browser-Pilot (`bp`)** is an ultra-fast, high-accuracy, **zero-LLM-lock-in** interactive browser automation and QA verification engine built natively on **Chromium CDP** and **Firefox W3C WebDriver BiDi** (with zero Playwright, Puppeteer, or `geckodriver` dependencies).
 
 It turns any AI coding agent (**GitHub Copilot**, **Claude Code**, **OpenAI Codex**, **OpenCode**, **Cursor**, **Antigravity**) into an interactive human-like QA engineer—replacing brittle *"write a blind test script $\rightarrow$ crash on selector $\rightarrow$ edit script $\rightarrow$ re-run from step 1"* loops with a persistent, real-time **`Observe -> Act -> Verify`** loop.
 
@@ -46,10 +46,10 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
         Chromium / Chrome / Edge (--remote-debugging-pipe | Chrome 144+ Attach | MV3 Extension)
 ```
 
-### 1. Native CDP Pipe Multiplexer (Zero Playwright / Puppeteer Dependency)
-- Communicates directly with Chromium over OS-level anonymous pipes (`--remote-debugging-pipe` on `stdio[3]/stdio[4]`) or WebSockets, eliminating intermediate driver protocol translation overhead.
+### 1. Native Dual-Protocol Multiplexer (Chromium CDP + Firefox WebDriver BiDi)
+- **Chromium Family (Chrome, Edge, Brave, Chromium)**: Communicates over OS-level anonymous pipes (`--remote-debugging-pipe` on `stdio[3]/stdio[4]`) or WebSockets, eliminating intermediate driver overhead.
+- **Mozilla Firefox (v129+ / v141+ Gecko)**: Connects directly to Firefox's built-in **W3C WebDriver BiDi** Remote Agent (`ws://127.0.0.1:<port>/session` via `--channel firefox`) with **zero `geckodriver` dependency**, including BiDi `network.addDataCollector` response body inspection for Soft-API Error sniffing.
 - Sub-2ms local daemon IPC via Windows Named Pipes (`\\.\pipe\browser-pilot-daemon-v1`) and Unix Domain Sockets.
-- Seamless handling of multi-tab `window.open` popups (auto-releasing shared-renderer `waitingForDebugger` locks) and out-of-process iframes.
 
 ### 2. 4-Way Perception Fusion, Table Folding & Incremental Diffs
 - Merges **CDP `DOMSnapshot` (`paintOrders` Z-stacking)** + **`Accessibility.getFullAXTree`** + **In-Page Framework Probe** (detecting React `__reactProps$`, Vue `@click`, `contenteditable`, and pointer heuristics even when ARIA attributes are missing) + optional **Set-of-Mark (`[e12]`)** collision-free visual badges.
@@ -175,9 +175,9 @@ Browser-Pilot supports three connection modes:
 ## CLI Reference (`bp`)
 
 ```bash
-# Session & Tab Management
-bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium]
-bp attach [--chrome | --ext | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
+# Session & Tab Management (Chrome / Edge / Chromium / Firefox)
+bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
+bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
 bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
 bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
 bp sessions | bp close [-s <session>] [--all] | bp daemon-stop

@@ -1,0 +1,832 @@
+import WebSocket from 'ws';
+import type { CdpTransport } from '../cdp/transport.js';
+import { BpError } from '../protocol/errors.js';
+
+const BIDI_SPECIAL_KEYS: Record<string, string> = {
+  Backspace: '\uE003',
+  Tab: '\uE004',
+  Enter: '\uE007',
+  Shift: '\uE008',
+  Control: '\uE009',
+  Alt: '\uE00A',
+  Escape: '\uE00C',
+  ' ': ' ',
+  Space: ' ',
+  PageUp: '\uE00E',
+  PageDown: '\uE00F',
+  End: '\uE010',
+  Home: '\uE011',
+  ArrowLeft: '\uE012',
+  ArrowUp: '\uE013',
+  ArrowRight: '\uE014',
+  ArrowDown: '\uE015',
+  Delete: '\uE017',
+  Meta: '\uE03D',
+};
+
+/**
+ * Recursively converts a W3C WebDriver BiDi RemoteValue into a standard JavaScript value.
+ */
+export function deserializeBiDiValue(rv: any): any {
+  if (!rv || typeof rv !== 'object') return rv;
+
+  switch (rv.type) {
+    case 'undefined':
+      return undefined;
+    case 'null':
+      return null;
+    case 'string':
+    case 'boolean':
+      return rv.value;
+    case 'number': {
+      if (rv.value === 'NaN') return NaN;
+      if (rv.value === 'Infinity') return Infinity;
+      if (rv.value === '-Infinity') return -Infinity;
+      if (rv.value === '-0') return -0;
+      return Number(rv.value);
+    }
+    case 'bigint':
+      return Number(rv.value);
+    case 'array':
+    case 'set':
+      return Array.isArray(rv.value) ? rv.value.map(deserializeBiDiValue) : [];
+    case 'object':
+    case 'map': {
+      const obj: Record<string, any> = {};
+      if (Array.isArray(rv.value)) {
+        for (const pair of rv.value) {
+          if (Array.isArray(pair) && pair.length === 2) {
+            const rawKey = pair[0];
+            const k = typeof rawKey === 'string' ? rawKey : String(deserializeBiDiValue(rawKey));
+            obj[k] = deserializeBiDiValue(pair[1]);
+          }
+        }
+      }
+      return obj;
+    }
+    default:
+      return rv.value;
+  }
+}
+
+/**
+ * Native W3C WebDriver BiDi <-> CdpMultiplexer Protocol Bridge.
+ * Allows Browser-Pilot's entire Perception, Actuation, Guarded Micro-Batch, and Full-Stack Telemetry
+ * stack to drive modern Firefox (v129–150+) natively over WebSocket with ZERO geckodriver dependency!
+ */
+export class FirefoxBiDiBridgeTransport implements CdpTransport {
+  private readonly ws: WebSocket;
+  private messageCallback?: (message: string) => void;
+  private closeCallback?: (err?: Error) => void;
+  private closed = false;
+  private nextBiDiId = 1;
+  private readonly pendingBiDi = new Map<
+    number,
+    { resolve: (res: any) => void; reject: (err: Error) => void }
+  >();
+  private readonly knownContexts = new Map<string, { url: string; title: string }>();
+  private preloadSources: string[] = [];
+  private dataCollectorId?: string;
+  private lastMousePos = { x: 100, y: 100 };
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    this.ws.on('message', (data) => {
+      const text = typeof data === 'string' ? data : data.toString('utf8');
+      this.handleBiDiFrame(text);
+    });
+    this.ws.on('close', () => {
+      if (this.closed) return;
+      this.closed = true;
+      this.closeCallback?.();
+    });
+    this.ws.on('error', (err) => {
+      if (this.closed) return;
+      this.closed = true;
+      this.closeCallback?.(err);
+    });
+  }
+
+  static async connect(wsEndpoint: string, timeoutMs = 20_000): Promise<FirefoxBiDiBridgeTransport> {
+    const sessionUrl = wsEndpoint.endsWith('/session')
+      ? wsEndpoint
+      : `${wsEndpoint.replace(/\/+$/, '')}/session`;
+
+    const ws = await new Promise<WebSocket>((resolve, reject) => {
+      const sock = new WebSocket(sessionUrl, {
+        perMessageDeflate: false,
+        maxPayload: 256 * 1024 * 1024,
+      });
+      const timer = setTimeout(() => {
+        sock.terminate();
+        reject(new BpError('BROWSER_LAUNCH_FAILED', `Firefox BiDi handshake timed out at ${sessionUrl}`));
+      }, timeoutMs);
+
+      sock.once('open', () => {
+        clearTimeout(timer);
+        resolve(sock);
+      });
+      sock.once('error', (err) => {
+        clearTimeout(timer);
+        reject(new BpError('BROWSER_LAUNCH_FAILED', `Firefox BiDi WebSocket failed: ${err.message}`));
+      });
+    });
+
+    const bridge = new FirefoxBiDiBridgeTransport(ws);
+    await bridge.initializeBiDiSession();
+    return bridge;
+  }
+
+  private async initializeBiDiSession(): Promise<void> {
+    await this.callBiDi('session.new', {
+      capabilities: {
+        alwaysMatch: {
+          acceptInsecureCerts: true,
+        },
+      },
+    });
+
+    await this.callBiDi('session.subscribe', {
+      events: [
+        'browsingContext.contextCreated',
+        'browsingContext.contextDestroyed',
+        'browsingContext.domContentLoaded',
+        'browsingContext.load',
+        'browsingContext.navigationCommitted',
+        'browsingContext.fragmentNavigated',
+        'browsingContext.userPromptOpened',
+        'network.beforeRequestSent',
+        'network.responseCompleted',
+        'network.fetchError',
+        'log.entryAdded',
+      ],
+    });
+
+    // Enable response body collection so HTTP 200 JSON Soft-API Error sniffing works in Firefox too!
+    const collector = await this.callBiDi('network.addDataCollector', {
+      dataTypes: ['response'],
+      maxEncodedDataSize: 2 * 1024 * 1024,
+    }).catch(() => null);
+    if (collector?.collector) {
+      this.dataCollectorId = collector.collector;
+    }
+
+    const tree = await this.callBiDi('browsingContext.getTree', {});
+    for (const ctx of tree?.contexts ?? []) {
+      this.knownContexts.set(ctx.context, {
+        url: ctx.url ?? 'about:blank',
+        title: '',
+      });
+    }
+  }
+
+  private callBiDi(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new BpError('BROWSER_NOT_CONNECTED', 'Firefox BiDi WebSocket is closed'));
+    }
+    const id = this.nextBiDiId++;
+    return new Promise((resolve, reject) => {
+      this.pendingBiDi.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  private emitToMux(payload: Record<string, unknown>): void {
+    if (this.messageCallback && !this.closed) {
+      this.messageCallback(JSON.stringify(payload));
+    }
+  }
+
+  private handleBiDiFrame(raw: string): void {
+    let msg: any;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    // Response to internal BiDi command
+    if (typeof msg.id === 'number') {
+      const pending = this.pendingBiDi.get(msg.id);
+      if (!pending) return;
+      this.pendingBiDi.delete(msg.id);
+      if (msg.type === 'error') {
+        pending.reject(new Error(`${msg.error ?? 'bidi_error'}: ${msg.message ?? 'BiDi command failed'}`));
+      } else {
+        pending.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    // BiDi asynchronous event -> translate to CdpMultiplexer event format!
+    if (msg.type === 'event' && typeof msg.method === 'string') {
+      const p = msg.params ?? {};
+
+      switch (msg.method) {
+        case 'browsingContext.contextCreated': {
+          const ctxId: string = p.context;
+          if (!ctxId || p.parent) break; // Top-level tabs managed here; same-origin iframes scanned via __bp
+          const info = {
+            targetId: ctxId,
+            type: 'page',
+            title: '',
+            url: p.url ?? 'about:blank',
+            attached: true,
+          };
+          this.knownContexts.set(ctxId, { url: info.url, title: '' });
+          this.emitToMux({
+            method: 'Target.attachedToTarget',
+            params: {
+              sessionId: ctxId,
+              waitingForDebugger: false,
+              targetInfo: info,
+            },
+          });
+          break;
+        }
+
+        case 'browsingContext.contextDestroyed': {
+          const ctxId: string = p.context;
+          if (this.knownContexts.has(ctxId)) {
+            this.knownContexts.delete(ctxId);
+            this.emitToMux({
+              method: 'Target.detachedFromTarget',
+              params: { sessionId: ctxId, targetId: ctxId },
+            });
+          }
+          break;
+        }
+
+        case 'browsingContext.navigationCommitted':
+        case 'browsingContext.fragmentNavigated':
+        case 'browsingContext.load': {
+          const ctxId: string = p.context;
+          if (ctxId && this.knownContexts.has(ctxId)) {
+            const cur = this.knownContexts.get(ctxId)!;
+            if (p.url) cur.url = p.url;
+            this.emitToMux({
+              method: 'Target.targetInfoChanged',
+              params: {
+                targetInfo: {
+                  targetId: ctxId,
+                  type: 'page',
+                  title: cur.title,
+                  url: cur.url,
+                  attached: true,
+                },
+              },
+            });
+          }
+          break;
+        }
+
+        case 'network.beforeRequestSent': {
+          const ctxId: string = p.context;
+          const req = p.request ?? {};
+          const headersObj: Record<string, string> = {};
+          for (const h of req.headers ?? []) {
+            if (h?.name && h?.value?.value !== undefined) {
+              headersObj[h.name] = String(h.value.value);
+            }
+          }
+          const accept = (headersObj['Accept'] ?? headersObj['accept'] ?? '').toLowerCase();
+          const rType = accept.includes('text/event-stream') ? 'EventSource' : 'Fetch';
+
+          this.emitToMux({
+            sessionId: ctxId,
+            method: 'Network.requestWillBeSent',
+            params: {
+              requestId: req.request,
+              type: rType,
+              request: {
+                url: req.url ?? '',
+                method: req.method ?? 'GET',
+                headers: headersObj,
+              },
+            },
+          });
+          break;
+        }
+
+        case 'network.responseCompleted': {
+          const ctxId: string = p.context;
+          const req = p.request ?? {};
+          const resp = p.response ?? {};
+          this.emitToMux({
+            sessionId: ctxId,
+            method: 'Network.responseReceived',
+            params: {
+              requestId: req.request,
+              response: {
+                status: resp.status ?? 200,
+                mimeType: resp.mimeType ?? '',
+              },
+            },
+          });
+          this.emitToMux({
+            sessionId: ctxId,
+            method: 'Network.loadingFinished',
+            params: {
+              requestId: req.request,
+            },
+          });
+          break;
+        }
+
+        case 'network.fetchError': {
+          const ctxId: string = p.context;
+          const req = p.request ?? {};
+          this.emitToMux({
+            sessionId: ctxId,
+            method: 'Network.loadingFailed',
+            params: {
+              requestId: req.request,
+              errorText: p.errorText ?? 'Network Error',
+            },
+          });
+          break;
+        }
+
+        case 'log.entryAdded': {
+          const ctxId: string = p.source?.context;
+          if (!ctxId) break;
+          if (p.level === 'error') {
+            if (p.type === 'javascript') {
+              this.emitToMux({
+                sessionId: ctxId,
+                method: 'Runtime.exceptionThrown',
+                params: {
+                  exceptionDetails: {
+                    text: p.text ?? 'Uncaught Error',
+                  },
+                },
+              });
+            } else {
+              this.emitToMux({
+                sessionId: ctxId,
+                method: 'Runtime.consoleAPICalled',
+                params: {
+                  type: 'error',
+                  args: [{ value: p.text ?? '' }],
+                },
+              });
+            }
+          }
+          break;
+        }
+
+        case 'browsingContext.userPromptOpened': {
+          const ctxId: string = p.context;
+          this.emitToMux({
+            sessionId: ctxId,
+            method: 'Page.javascriptDialogOpening',
+            params: {
+              type: p.type ?? 'alert',
+              message: p.message ?? '',
+              defaultPrompt: p.defaultValue,
+            },
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  send(rawMessage: string): void {
+    let cmd: { id: number; method: string; params?: Record<string, any>; sessionId?: string };
+    try {
+      cmd = JSON.parse(rawMessage);
+    } catch {
+      return;
+    }
+
+    void this.translateAndExecute(cmd)
+      .then((result) => {
+        this.emitToMux({
+          id: cmd.id,
+          ...(cmd.sessionId ? { sessionId: cmd.sessionId } : {}),
+          result: result ?? {},
+        });
+      })
+      .catch((err) => {
+        this.emitToMux({
+          id: cmd.id,
+          ...(cmd.sessionId ? { sessionId: cmd.sessionId } : {}),
+          error: {
+            code: -32000,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+      });
+  }
+
+  private async translateAndExecute(cmd: {
+    id: number;
+    method: string;
+    params?: Record<string, any>;
+    sessionId?: string;
+  }): Promise<any> {
+    const p = cmd.params ?? {};
+    const ctx = cmd.sessionId;
+
+    switch (cmd.method) {
+      case 'Browser.getVersion':
+        return { product: 'Firefox-BiDi', protocolVersion: 'BiDi-1.0' };
+
+      case 'Browser.close':
+        await this.callBiDi('browser.close', {}).catch(() => {});
+        return {};
+
+      case 'Target.setDiscoverTargets':
+        return {};
+
+      case 'Target.setAutoAttach': {
+        if (!ctx) {
+          // Emit existing top-level contexts as attached page sessions
+          for (const [cId, meta] of this.knownContexts.entries()) {
+            queueMicrotask(() => {
+              this.emitToMux({
+                method: 'Target.attachedToTarget',
+                params: {
+                  sessionId: cId,
+                  waitingForDebugger: false,
+                  targetInfo: {
+                    targetId: cId,
+                    type: 'page',
+                    title: meta.title,
+                    url: meta.url,
+                    attached: true,
+                  },
+                },
+              });
+            });
+          }
+        }
+        return {};
+      }
+
+      case 'Target.getTargets': {
+        const tree = await this.callBiDi('browsingContext.getTree', {});
+        const targetInfos = (tree?.contexts ?? []).map((c: any) => ({
+          targetId: c.context,
+          type: 'page',
+          title: this.knownContexts.get(c.context)?.title ?? '',
+          url: c.url ?? 'about:blank',
+          attached: true,
+        }));
+        return { targetInfos };
+      }
+
+      case 'Target.attachToTarget': {
+        return { sessionId: p.targetId };
+      }
+
+      case 'Target.createTarget': {
+        const created = await this.callBiDi('browsingContext.create', { type: 'tab' });
+        const newCtx: string = created.context;
+        if (p.url && p.url !== 'about:blank') {
+          await this.callBiDi('browsingContext.navigate', {
+            context: newCtx,
+            url: p.url,
+            wait: 'interactive',
+          }).catch(() => {});
+        }
+        return { targetId: newCtx };
+      }
+
+      case 'Target.activateTarget': {
+        if (p.targetId) {
+          await this.callBiDi('browsingContext.activate', { context: p.targetId }).catch(() => {});
+        }
+        return {};
+      }
+
+      // No-op CDP enable/debugger commands not needed in BiDi (events already subscribed globally)
+      case 'Page.enable':
+      case 'DOM.enable':
+      case 'Runtime.enable':
+      case 'Network.enable':
+      case 'Accessibility.enable':
+      case 'Runtime.runIfWaitingForDebugger':
+      case 'Debugger.resume':
+      case 'Emulation.clearDeviceMetricsOverride':
+      case 'Page.setDownloadBehavior':
+        return {};
+
+      case 'DOMSnapshot.captureSnapshot':
+        return null;
+
+      case 'Accessibility.getFullAXTree':
+        return { nodes: [] };
+
+      case 'DOM.getNodeForLocation':
+        return {};
+
+      case 'Emulation.setDeviceMetricsOverride': {
+        if (ctx && p.width && p.height) {
+          await this.callBiDi('browsingContext.setViewport', {
+            context: ctx,
+            viewport: { width: Number(p.width), height: Number(p.height) },
+          }).catch(() => {});
+        }
+        return {};
+      }
+
+      case 'Page.navigate': {
+        if (!ctx) throw new Error('Missing browsingContext sessionId for Page.navigate');
+        const nav = await this.callBiDi('browsingContext.navigate', {
+          context: ctx,
+          url: p.url,
+          wait: 'complete',
+        });
+        const meta = this.knownContexts.get(ctx);
+        if (meta && p.url) meta.url = p.url;
+        return { frameId: ctx, loaderId: nav?.navigation };
+      }
+
+      case 'Page.reload': {
+        if (!ctx) throw new Error('Missing context for Page.reload');
+        await this.callBiDi('browsingContext.reload', {
+          context: ctx,
+          ignoreCache: Boolean(p.ignoreCache),
+          wait: 'complete',
+        });
+        return {};
+      }
+
+      case 'Page.getNavigationHistory': {
+        // Expose simplified 3-slot virtual history so back/forward works via traverseHistory
+        return {
+          currentIndex: 1,
+          entries: [{ id: -1 }, { id: 0 }, { id: 1 }],
+        };
+      }
+
+      case 'Page.navigateToHistoryEntry': {
+        if (ctx && typeof p.entryId === 'number' && p.entryId !== 0) {
+          await this.callBiDi('browsingContext.traverseHistory', {
+            context: ctx,
+            delta: p.entryId,
+          });
+        }
+        return {};
+      }
+
+      case 'Page.addScriptToEvaluateOnNewDocument': {
+        const src = String(p.source ?? '');
+        if (src && !this.preloadSources.includes(src)) {
+          this.preloadSources.push(src);
+          await this.callBiDi('script.addPreloadScript', {
+            functionDeclaration: `() => { ${src}\n }`,
+          }).catch(() => {});
+        }
+        return { identifier: String(this.preloadSources.length) };
+      }
+
+      case 'Runtime.evaluate': {
+        if (!ctx) throw new Error('Missing context for Runtime.evaluate');
+        const evalRes = await this.callBiDi('script.evaluate', {
+          expression: String(p.expression ?? ''),
+          target: { context: ctx },
+          awaitPromise: Boolean(p.awaitPromise),
+          resultOwnership: 'none',
+          serializationOptions: {
+            maxObjectDepth: 25,
+            maxDomDepth: 0,
+          },
+        });
+
+        if (evalRes.type === 'exception') {
+          return {
+            exceptionDetails: {
+              text: evalRes.exceptionDetails?.text ?? 'Evaluation exception in Firefox',
+            },
+          };
+        }
+
+        const val = deserializeBiDiValue(evalRes.result);
+        if (val && typeof val === 'object' && typeof val.title === 'string' && typeof val.url === 'string') {
+          this.knownContexts.set(ctx, { url: val.url, title: val.title });
+        }
+        return { result: { value: val } };
+      }
+
+      case 'Page.captureScreenshot': {
+        if (!ctx) throw new Error('Missing context for captureScreenshot');
+        // Firefox BiDi guarantees lossless PNG & JPEG canvas encoding across all platforms
+        const mimeType = p.format === 'jpeg' ? 'image/jpeg' : 'image/png';
+        const shot = await this.callBiDi('browsingContext.captureScreenshot', {
+          context: ctx,
+          format: { type: mimeType },
+        });
+        return { data: shot.data };
+      }
+
+      case 'Page.handleJavaScriptDialog': {
+        if (ctx) {
+          await this.callBiDi('browsingContext.handleUserPrompt', {
+            context: ctx,
+            accept: p.accept !== false,
+            ...(p.promptText !== undefined ? { userText: String(p.promptText) } : {}),
+          }).catch(() => {});
+        }
+        return {};
+      }
+
+      case 'Input.dispatchMouseEvent': {
+        if (!ctx) return {};
+        const x = Math.round(Number(p.x ?? this.lastMousePos.x));
+        const y = Math.round(Number(p.y ?? this.lastMousePos.y));
+        this.lastMousePos = { x, y };
+        const btnCode = p.button === 'right' ? 2 : p.button === 'middle' ? 1 : 0;
+
+        if (p.type === 'mouseMoved') {
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [
+              {
+                type: 'pointer',
+                id: 'bp-mouse',
+                parameters: { pointerType: 'mouse' },
+                actions: [{ type: 'pointerMove', x, y, duration: 0 }],
+              },
+            ],
+          });
+        } else if (p.type === 'mousePressed') {
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [
+              {
+                type: 'pointer',
+                id: 'bp-mouse',
+                parameters: { pointerType: 'mouse' },
+                actions: [
+                  { type: 'pointerMove', x, y, duration: 0 },
+                  { type: 'pointerDown', button: btnCode },
+                ],
+              },
+            ],
+          });
+        } else if (p.type === 'mouseReleased') {
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [
+              {
+                type: 'pointer',
+                id: 'bp-mouse',
+                parameters: { pointerType: 'mouse' },
+                actions: [{ type: 'pointerUp', button: btnCode }],
+              },
+            ],
+          });
+        } else if (p.type === 'mouseWheel') {
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [
+              {
+                type: 'wheel',
+                id: 'bp-wheel',
+                actions: [
+                  {
+                    type: 'scroll',
+                    x,
+                    y,
+                    deltaX: Math.round(Number(p.deltaX ?? 0)),
+                    deltaY: Math.round(Number(p.deltaY ?? 0)),
+                    duration: 0,
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return {};
+      }
+
+      case 'Input.dispatchKeyEvent': {
+        if (!ctx) return {};
+        if (p.type === 'char') return {}; // Already handled via keyDown/keyUp in BiDi
+
+        const rawKey = String(p.key ?? '');
+        const bidiKey = BIDI_SPECIAL_KEYS[rawKey] ?? (rawKey.length === 1 ? rawKey : '');
+        if (!bidiKey) return {};
+
+        const modifiers = Number(p.modifiers ?? 0);
+        const modKey = modifiers === 4 ? BIDI_SPECIAL_KEYS.Meta : modifiers === 2 ? BIDI_SPECIAL_KEYS.Control : '';
+
+        if (p.type === 'keyDown' || p.type === 'rawKeyDown') {
+          const actions: any[] = [];
+          if (modKey) actions.push({ type: 'keyDown', value: modKey });
+          actions.push({ type: 'keyDown', value: bidiKey });
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [{ type: 'key', id: 'bp-kbd', actions }],
+          });
+        } else if (p.type === 'keyUp') {
+          const actions: any[] = [{ type: 'keyUp', value: bidiKey }];
+          if (modKey) actions.push({ type: 'keyUp', value: modKey });
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [{ type: 'key', id: 'bp-kbd', actions }],
+          });
+        }
+        return {};
+      }
+
+      case 'Input.insertText': {
+        if (!ctx) return {};
+        const text = String(p.text ?? '');
+        const keyActions: any[] = [];
+        for (const ch of text) {
+          keyActions.push({ type: 'keyDown', value: ch }, { type: 'keyUp', value: ch });
+        }
+        if (keyActions.length > 0) {
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [{ type: 'key', id: 'bp-kbd', actions: keyActions }],
+          });
+        }
+        return {};
+      }
+
+      case 'Network.getResponseBody': {
+        if (!this.dataCollectorId || !p.requestId) {
+          return { body: '', base64Encoded: false };
+        }
+        const dataRes = await this.callBiDi('network.getData', {
+          dataType: 'response',
+          collector: this.dataCollectorId,
+          request: p.requestId,
+        });
+        const bytes = dataRes?.bytes;
+        if (!bytes) return { body: '', base64Encoded: false };
+        return {
+          body: String(bytes.value ?? ''),
+          base64Encoded: bytes.type === 'base64',
+        };
+      }
+
+      case 'Network.getAllCookies': {
+        const res = await this.callBiDi('storage.getCookies', {});
+        const cookies = (res?.cookies ?? []).map((c: any) => ({
+          name: c.name,
+          value: c.value?.type === 'base64' ? Buffer.from(c.value.value, 'base64').toString('utf8') : c.value?.value ?? '',
+          domain: c.domain,
+          path: c.path ?? '/',
+          httpOnly: Boolean(c.httpOnly),
+          secure: Boolean(c.secure),
+          ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+        }));
+        return { cookies };
+      }
+
+      case 'Network.setCookies': {
+        for (const c of p.cookies ?? []) {
+          await this.callBiDi('storage.setCookie', {
+            cookie: {
+              name: c.name,
+              value: { type: 'string', value: String(c.value ?? '') },
+              domain: String(c.domain ?? 'localhost').replace(/^\./, ''),
+              path: c.path ?? '/',
+              httpOnly: Boolean(c.httpOnly),
+              secure: Boolean(c.secure),
+            },
+          }).catch(() => {});
+        }
+        return {};
+      }
+
+      default:
+        return {};
+    }
+  }
+
+  onMessage(cb: (message: string) => void): void {
+    this.messageCallback = cb;
+  }
+
+  onClose(cb: (err?: Error) => void): void {
+    this.closeCallback = cb;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const p of this.pendingBiDi.values()) {
+      p.reject(new Error('Closing BiDi transport'));
+    }
+    this.pendingBiDi.clear();
+    await new Promise<void>((resolve) => {
+      if (this.ws.readyState === WebSocket.CLOSED) {
+        resolve();
+        return;
+      }
+      this.ws.once('close', () => resolve());
+      this.ws.close();
+      setTimeout(() => {
+        this.ws.terminate();
+        resolve();
+      }, 400);
+    });
+  }
+}

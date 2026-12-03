@@ -1,0 +1,142 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { BrowserSession, BpError, discoverFirefoxBinary } from '../../src/index.js';
+import { startArenaServer, type ArenaServer } from './server.js';
+
+let hasFirefox = false;
+try {
+  discoverFirefoxBinary();
+  hasFirefox = true;
+} catch {
+  hasFirefox = false;
+}
+
+describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Torture Suite', () => {
+  let arena: ArenaServer;
+  let session: BrowserSession;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-firefox-arena-'));
+
+  beforeAll(async () => {
+    arena = await startArenaServer();
+    session = await BrowserSession.launch({
+      sessionId: `fx-arena-${Date.now()}`,
+      role: `fx-role-${Date.now()}`,
+      browserChannel: 'firefox',
+      url: arena.url,
+      headless: true,
+      viewport: { width: 1440, height: 900 },
+    });
+  }, 35_000);
+
+  afterAll(async () => {
+    await session?.close();
+    await arena?.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('FX-1: Launches Firefox over native WebDriver BiDi (zero geckodriver), scans DOM & settles cleanly with active SSE', async () => {
+    const snap = await session.observe({ full: true });
+    expect(snap.mode).toBe('full');
+    expect(snap.visibleInteractiveCount).toBeGreaterThanOrEqual(8);
+    console.log(`[Firefox BiDi Benchmark] Perception Scan Latency: ${snap.scanDurationMs}ms`);
+
+    const healthyBtn = snap.nodes.find((n) => n.name === 'Ping Healthy API')!;
+    expect(healthyBtn).toBeDefined();
+
+    const receipt = await session.act({ op: 'click', ref: healthyBtn.ref });
+    expect(receipt.ok).toBe(true);
+    expect(receipt.status).toBe('OK');
+    expect(receipt.causal.settleDurationMs).toBeLessThan(900);
+    console.log(`[Firefox BiDi Benchmark] Action + Settle Latency: ${receipt.durationMs}ms`);
+  });
+
+  it('FX-2: Discovers & physically clicks non-ARIA React Fiber <div onClick> in Gecko', async () => {
+    const snap = await session.observe({ full: true });
+    const fiberNode = snap.nodes.find((n) => n.name === 'Quick Approve Item')!;
+    expect(fiberNode).toBeDefined();
+    expect(fiberNode.interactiveSource).toBe('react');
+
+    const receipt = await session.act({ op: 'click', ref: fiberNode.ref });
+    expect(receipt.ok).toBe(true);
+
+    const check = await session.assert({ visibleText: 'APPROVED_VIA_FIBER' });
+    expect(check.passed).toBe(true);
+  });
+
+  it('FX-3: Defeats React _valueTracker trap & executes 3-step Guarded Micro-Batch in Firefox', async () => {
+    const snap = await session.observe({ full: true });
+    const refInput = snap.nodes.find((n) => n.name === 'Order Reference')!;
+    const prioSelect = snap.nodes.find((n) => n.tag === 'select')!;
+    const submitBtn = snap.nodes.find((n) => n.name === 'Submit Controlled')!;
+
+    const batchRes = await session.batch([
+      { op: 'fill', ref: refInput.ref, value: 'ORD-FX-2026' },
+      { op: 'select', ref: prioSelect.ref, value: 'High Priority' },
+      { op: 'click', ref: submitBtn.ref },
+    ]);
+
+    expect(batchRes.ok).toBe(true);
+    expect(batchRes.completedSteps).toBe(3);
+
+    const check = await session.assert({ visibleText: 'SUBMITTED:ORD-FX-2026:high' });
+    expect(check.passed).toBe(true);
+  });
+
+  it('FX-4: Solves Z-Index Modal occlusion & Partial Badge Safe-Point quadrant click in Gecko', async () => {
+    const snapBefore = await session.observe({ full: true });
+    const openModalBtn = snapBefore.nodes.find((n) => n.name === 'Open Security Modal')!;
+    const bgVictimBtn = snapBefore.nodes.find((n) => n.name === 'Background Action')!;
+
+    await session.act({ op: 'click', ref: openModalBtn.ref });
+    const modalSnap = await session.observe({ full: true });
+    expect(modalSnap.occludedCount).toBeGreaterThan(0);
+
+    await expect(session.act({ op: 'click', ref: bgVictimBtn.ref })).rejects.toThrowError(BpError);
+
+    const partialConfirm = modalSnap.nodes.find((n) => n.name === 'Confirm Clearance')!;
+    expect(partialConfirm.occluded).toBe(false);
+
+    const confirmReceipt = await session.act({ op: 'click', ref: partialConfirm.ref });
+    expect(confirmReceipt.ok).toBe(true);
+
+    const check = await session.assert({ visibleText: 'MODAL_CONFIRMED_SAFELY' });
+    expect(check.passed).toBe(true);
+  });
+
+  it('FX-5: Captures HTTP 200 JSON Soft-API Error via BiDi DataCollector & detects Dead No-Op button', async () => {
+    const snap = await session.observe({ full: true });
+    const softErrBtn = snap.nodes.find((n) => n.name === 'Save Restricted Record')!;
+    const deadBtn = snap.nodes.find((n) => n.name === 'Broken Ghost Button')!;
+
+    const softReceipt = await session.act({ op: 'click', ref: softErrBtn.ref });
+    expect(softReceipt.status).toBe('SOFT_ERROR_DETECTED');
+    expect(softReceipt.telemetry.networkAnomalies[0].kind).toBe('soft_api_error');
+
+    const deadReceipt = await session.act({ op: 'click', ref: deadBtn.ref });
+    expect(deadReceipt.ok).toBe(false);
+    expect(deadReceipt.status).toBe('NO_EFFECT');
+  });
+
+  it('FX-6: Solves floating Portal <div role="combobox"> in 1 select action & captures SoM screenshot in Firefox', async () => {
+    const snap = await session.observe({ full: true });
+    const combo = snap.nodes.find((n) => n.name === 'Department Combobox')!;
+
+    const receipt = await session.act({
+      op: 'select',
+      ref: combo.ref,
+      value: 'Global Operations',
+    });
+    expect(receipt.ok).toBe(true);
+
+    const check = await session.assert({ visibleText: 'DEPT_SELECTED:Global Operations' });
+    expect(check.passed).toBe(true);
+
+    const somPath = path.join(tempDir, 'fx-som.png');
+    const somSnap = await session.observe({ somPath });
+    expect(somSnap.somImagePath).toBe(somPath);
+    expect(fs.existsSync(somPath)).toBe(true);
+    expect(fs.statSync(somPath).size).toBeGreaterThan(1000);
+  });
+});

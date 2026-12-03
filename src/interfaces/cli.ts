@@ -70,8 +70,8 @@ function printHelp(): void {
   console.log(`Browser-Pilot (bp) — Native CDP Interactive Browser QA Engine
 
 Usage:
-  bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium]
-  bp attach [--chrome | --ext | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
+  bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
+  bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
   bp obs [--full] [--scope <ref>] [--find <text>] [--som <file.webp>] [-s <session>]
   bp act <op> [ref] [value] [--submit] [--shot] [--note <stepDesc>] [-s <session>]
   bp batch '<jsonStepsArray>' | --file <steps.json> [-s <session>]
@@ -244,9 +244,11 @@ async function main(): Promise<void> {
     case 'attach': {
       const mode = boolFlag(flags, 'ext')
         ? 'extension'
-        : flags['cdp']
-          ? 'cdp-url'
-          : 'chrome-auto';
+        : boolFlag(flags, 'firefox')
+          ? 'firefox-bidi'
+          : flags['cdp']
+            ? 'cdp-url'
+            : 'chrome-auto';
       const res = await client.call(
         'session.attach',
         {
