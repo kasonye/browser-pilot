@@ -35,10 +35,10 @@ const ARENA_HTML = `<!DOCTYPE html>
     <!-- 1. Non-ARIA React Fiber <div onClick> + Controlled _valueTracker Input -->
     <section class="panel">
       <h2>1. React Fiber &amp; _valueTracker Trap</h2>
-      <div id="react-fiber-div">Quick Approve Case</div>
+      <div id="react-fiber-div">Quick Approve Item</div>
       <span id="react-fiber-result">idle</span>
       <div style="margin-top: 10px;">
-        <label for="controlled-input">Case Reference</label>
+        <label for="controlled-input">Order Reference</label>
         <input id="controlled-input" type="text" placeholder="Enter Ref No" />
         <select id="priority-select">
           <option value="low">Low Priority</option>
@@ -118,7 +118,7 @@ const ARENA_HTML = `<!DOCTYPE html>
     // 2. Attach simulated React __reactProps$ onto plain <div> with NO role & NO cursor:pointer!
     const fiberDiv = document.getElementById('react-fiber-div');
     fiberDiv['__reactProps$99x'] = {
-      label: 'Quick Approve Case',
+      label: 'Quick Approve Item',
       onClick: () => {
         document.getElementById('react-fiber-result').textContent = 'APPROVED_VIA_FIBER';
       }
@@ -187,7 +187,7 @@ const ARENA_HTML = `<!DOCTYPE html>
       const r = await fetch('/api/save-restricted', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ caseId: 'EA26110004' })
+        body: JSON.stringify({ orderId: 'ORD-2026-0042' })
       });
       const data = await r.json();
       document.getElementById('api-ui-status').textContent = 'done:' + data.code;
@@ -202,7 +202,7 @@ const ARENA_HTML = `<!DOCTYPE html>
     // 7. Rich-Text Same-Origin Iframe Setup
     const ifr = document.getElementById('tinymce-mock');
     ifr.contentDocument.open();
-    ifr.contentDocument.write('<!DOCTYPE html><html><body style="margin:6px;"><div id="rte-body" contenteditable="true" role="textbox" aria-label="Case Memo Editor">Initial memo</div></body></html>');
+    ifr.contentDocument.write('<!DOCTYPE html><html><body style="margin:6px;"><div id="rte-body" contenteditable="true" role="textbox" aria-label="Rich Memo Editor">Initial memo</div></body></html>');
     ifr.contentDocument.close();
 
     // 8. Custom Drag-and-Drop Dropzone
@@ -215,7 +215,7 @@ const ARENA_HTML = `<!DOCTYPE html>
       }
     });
 
-    // 9. Synchronous shared-renderer window.open + async API + popup.location.replace (WFCS Prepare Letter pattern)
+    // 9. Synchronous shared-renderer window.open + async API + popup.location.replace
     document.getElementById('popup-preview-btn').addEventListener('click', async () => {
       const popup = window.open('/preview-popup?preparing=1', '_blank');
       if (!popup) {
@@ -283,7 +283,7 @@ export async function startArenaServer(): Promise<ArenaServer> {
           JSON.stringify({
             code: 5001,
             success: false,
-            message: 'Insufficient Officer Clearance for Restricted Case',
+            message: 'Insufficient Role Permission for Restricted Resource',
           })
         );
       }, 25);

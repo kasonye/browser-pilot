@@ -1,87 +1,226 @@
-# Browser-Pilot (`bp`) — 极致速度与高准确率的 AI 交互式浏览器测试底座
+# Browser-Pilot (`bp`)
 
-**零内置大模型绑定 · 原生直连 CDP 裸管道 · 四维渲染融合感知 · 零静默假点击 · 前后端全链路遥测**
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js >= 20.19](https://img.shields.io/badge/Node.js-%3E%3D20.19-339933.svg)](https://nodejs.org/)
+[![TypeScript 5.7](https://img.shields.io/badge/TypeScript-5.7-3178C6.svg)](https://www.typescriptlang.org/)
+[![MCP Compatible](https://img.shields.io/badge/MCP-2025--03--26-059669.svg)](https://modelcontextprotocol.io/)
 
-`Browser-Pilot`（命令行简称 `bp`）专为彻底消灭“AI 盲写自动化测试脚本 $\rightarrow$ 选择器报错崩溃 $\rightarrow$ 反复修改重头跑”的低效死循环而设计。它作为跨 Agent 通用浏览器底座，让 **Claude Code、Codex、OpenCode、Antigravity** 等任意外部 AI 大脑能够像资深人类测试工程师一样，在持久化的真实浏览器会话中**看一步、点一步（或受保护微批连跑）、当场核验 UI 与底层接口健康度**。
+**[English](./README.md)** | **[简体中文](./README.zh-CN.md)**
 
----
+**Browser-Pilot (`bp`)** 是一套原生构建于 **Chrome DevTools Protocol (CDP)** 之上的极速、高准确率、**零内置大模型绑定**的交互式浏览器自动化与 QA 验证引擎。
 
-## 核心特性
-
-1. **原生极速架构（零 Playwright 中间层损耗）**：
-   - 托管模式采用 Chromium `--remote-debugging-pipe`（OS 级匿名/命名管道裸流），守护进程采用本地 Named Pipe / Unix Domain Socket（IPC 往返 `< 1ms`）。
-   - 自适应微静默等待器（Adaptive Quiescence）精准免疫 **SSE 长连接 (`EventSource`) 与 WebSocket** 干扰，页面稳定后 `~32ms` 毫秒级放行。
-2. **四维融合感知 + 增量语义 Diff**：
-   - 单次并行融合 `DOMSnapshot`（含 `paintOrders` 渲染层序）+ `AXTree` + 页面内框架探针（穿透识别无 ARIA 的 React `__reactProps$`、Vue 组件、`contenteditable` 富文本）+ **Set-of-Mark (`[e12]`) 高清防重叠视觉标注截图**。
-   - 五点 `elementFromPoint` 遮挡求解器：自动屏蔽被弹窗遮罩挡住的背景元素；当按钮中心被角标局部遮挡时，自动偏移至安全点击象限。
-   - 页内交互默认返回 **Incremental Delta**，节省 **80%～90%** 上下文 Token。
-3. **框架保真物理交互 + 受保护微批熔断器（Guarded Micro-Batch）**：
-   - 原生攻克 React `_valueTracker` 受控输入状态脱节陷阱、局部虚拟滚动容器自动居中寻路、以及自定义拖拽上传区（`DataTransfer` 文件流合成）。
-   - 支持单回合下发连续表单动作数组，每小步前执行亚毫秒级三项安全不变量检查——一旦中途跳出意外弹窗或接口异常，**断路器立即原地熔断**并返回实时现场。
-4. **动作后因果验证（终结“静默假成功”）+ 业务软报错嗅探**：
-   - 点击未产生任何 DOM/网络/路由/值变化时自动识别为 `NO_EFFECT`（内置跨水合间隙微重试 1 次，绝不谎报 `OK`）。
-   - 每步回执自动附带 `HTTP 4xx/5xx`、**`HTTP 200` 但 JSON 返回 `{ code: 5001, success: false }` 的业务软报错**、以及 `Console / Uncaught` 异常。
-5. **双通道接入与一键赋能**：
-   - 同时提供 `bp` 极速 CLI、仅含 **6 个高内聚原语**的 `bp-mcp` 服务、Chrome MV3 零重启标签页桥接扩展（`extension/`），以及一键生成可视化 HTML 验收报告与 `.spec.ts` 回归脚本。
+它专为 **GitHub Copilot**、**Claude Code**、**OpenAI Codex**、**OpenCode**、**Cursor**、**Antigravity** 等外部 AI 编程智能体提供通用浏览器手眼底座——彻底取代脆弱低效的*“盲写测试脚本 $\rightarrow$ 选择器报错崩溃 $\rightarrow$ 修改脚本 $\rightarrow$ 从头重跑”*死循环，实现像真人测试工程师一样的 **`观察 (Observe) -> 单步/微批执行 (Act) -> 全栈因果核验 (Verify)`** 实时闭环。
 
 ---
 
-## 快速构建与安装
+## 为什么需要 Browser-Pilot？
 
-```bash
-cd D:/IdeaProjects/browser-pilot
-npm install
-npm run build
-npm test          # 运行 8 大魔鬼场景实测靶场 (Torture Arena) 与延迟基准测试
-npm link          # 全局注册 bp 与 bp-mcp 命令
+传统浏览器自动化方案在配合 AI 智能体时普遍存在四大痛点：
+- **盲写脚本反复试错**：仅凭前端源码猜测 DOM 选择器，遇到动态弹窗、异步加载、水合延迟或权限态差异极易中断重来。
+- **纯无障碍树（A11y Tree）高盲区**：真实企业级 Web 应用中有超过 50% 的自定义组件（如 `<div onClick>`、纯图标按钮、自定义下拉框、富文本 iframe）缺少标准 ARIA 属性，在常规 MCP 工具中直接“隐身”。
+- **上下文膨胀与高延迟**：动辄暴露 70+ 个细碎工具 Schema 并每回合重复回传完整页面树，迅速耗尽上下文窗口并拖慢模型首字延迟。
+- **“静默假成功”与接口暗病漏检**：常规驱动只要发出鼠标事件未抛异常即返回成功，无法识别点击落在未水合帧、被遮罩拦截的无反应空点，也无法自动揪出 `HTTP 200` 但业务 JSON 返回 `{ code: 5001, success: false }` 的软报错。
 
-# 一键将交互式测试 Skill、MCP 与“禁止盲写临时测试脚本”铁律安装到 GitHub Copilot (IDEA/VS Code)、Claude Code、Codex、OpenCode 与 Antigravity：
-bp install-skills --global --with-rules --with-mcp
+Browser-Pilot 从底层协议与页面微内核层面一次性解决了上述问题。
+
+---
+
+## 核心架构与技术特性
+
+```
+外部 AI 智能体 (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / Antigravity)
+        │
+        ├── 极速 CLI (`bp`)     ──┐
+        └── 6 原语精简 MCP 服务 ──┴──► 本地 Named Pipe / Unix Socket 常驻守护进程 (< 2ms IPC)
+                                              │
+             ┌────────────────────────────────┼────────────────────────────────┐
+             ▼                                ▼                                ▼
+     四维融合与增量感知层               框架保真物理执行层                因果验证与全栈遥测层
+  • DOMSnapshot (paintOrders 层序)   • 五点命中预检与安全点击点偏移     • NO_EFFECT 静默假点击拦截自愈
+  • Accessibility.getFullAXTree      • React _valueTracker 原型同步    • ~32ms 自适应微静默放行
+  • React/Vue 组件实例穿透探针        • 带断路器的受保护微批执行         • 自动免疫 SSE / WebSocket 干扰
+  • 增量结构 Delta & SoM 视觉锚点     • 嵌套虚拟滚动寻路与拖拽上传合成   • HTTP 异常与 JSON 业务软报错嗅探
+             │                                │                                │
+             └────────────────────────────────┼────────────────────────────────┘
+                                              ▼
+        真实浏览器内核 (--remote-debugging-pipe 裸管道 | Chrome 144+ 直连 | MV3 扩展桥)
 ```
 
-### GitHub Copilot（IntelliJ IDEA / VS Code）配置说明
+### 1. 零 Playwright 依赖的原生 CDP 管道多路复用器
+- 托管模式采用 Chromium `--remote-debugging-pipe`（`stdio[3]/stdio[4]` NUL 分隔裸流通信），绕过中间驱动转发与 TCP 协议栈开销；守护进程采用 Windows Named Pipe / Unix Domain Socket，本地 IPC 往返 `< 2ms`。
+- 原生扁平化管理多标签页、跨域嵌套 `iframe` 以及同源 `window.open` 弹出预览窗（自动释放子目标 `waitingForDebugger` 锁，杜绝父子共享渲染线程互锁卡死）。
 
-`bp install-skills --global --with-rules --with-mcp` 会无损合并并保留你原有的其它 MCP 服务（如 `copilot-dbeaver-mcp`），自动配置：
-- **IntelliJ IDEA 全局 MCP**：`%LOCALAPPDATA%\github-copilot\intellij\mcp.json`
-- **IntelliJ IDEA 全局 Skill 与规则**：`%LOCALAPPDATA%\github-copilot\jetbrains-skills\browser-pilot\SKILL.md` 与 `global-copilot-instructions.md`
-- **VS Code 全局 MCP**：`%APPDATA%\Code\User\mcp.json`
-- **项目级（`--project .`）**：`.github/skills/browser-pilot/SKILL.md`、`.github/copilot-instructions.md` 与 `.vscode/mcp.json`
+### 2. 四维渲染数据融合感知 + 增量结构 Diff
+- 单次并行拉取 `DOMSnapshot`（含真实绘制层序 `paintOrders`）+ `AXTree` + 页面常驻探针（穿透提取无 ARIA 语义的 React `__reactProps$`、Vue 事件绑定与 `contenteditable` 富文本）+ 可选 **Set-of-Mark (`[e12]`)** 防重叠高清视觉锚点截图。
+- **五点 `elementFromPoint` 遮挡求解器**：数学级屏蔽被 Modal 遮罩挡在底层的背景按钮；当目标元素中心被角标局部覆盖时，自动计算安全象限坐标精准点击。
+- **节省 80%～90% Token**：同页交互默认仅返回 **Incremental Delta**（新增、变更、移除节点摘要），大幅降低长链路测试的上下文消耗。
 
-如需手动配置到 GitHub Copilot 的 `mcp.json`：
+### 3. 框架保真物理交互 + 受保护微批熔断器（Guarded Micro-Batch）
+- **破除 React 受控状态脱节陷阱**：调用原生原型 Value Setter 并同步重置内部 `_valueTracker`，完整派发物理指针与键盘冒泡事件链。
+- **局部滚动容器寻路与拖拽文件合成**：自动识别最近的可滚动父容器（如虚拟滚动表格、长弹窗）将目标居中；支持向非 `<input type="file">` 的自定义拖拽上传区直接注入二进制 `DataTransfer` 文件流。
+- **单回合微批连跑 + 毫秒级断路器**：允许 AI 单次提交多步确定性表单指令数组，每小步前自动校验三项安全不变量（无意外弹窗、无接口/控制台报错、目标健在且无遮挡），一旦异常立即原地熔断并返回最新现场。
+
+### 4. 动作后因果核验闭环 + 前后端全栈遥测
+- **终结“静默假成功”（`NO_EFFECT`）**：每次点击/输入后自动核验是否产生至少一项因果信号（DOM 变更、值/URL/焦点变化、弹窗、下载或网络请求）；若零反应则跨水合间隙自动微重试 1 次，仍无反应明确上报 `NO_EFFECT` 诊断原因。
+- **免疫长连接干扰的自适应微静默**：仅追踪当前动作因果派生的非流式 `fetch/XHR` 归零 + 连续两帧 `requestAnimationFrame` 布局稳定（`~32ms`），彻底告别 `networkidle` 在 SSE（`EventSource`）或 WebSocket 页面上的超时假死。
+- **全栈异常一体回传**：每步回执自动附带 `HTTP 4xx/5xx`、未捕获异常、自动防死锁处理的原生 `alert/confirm` 弹窗，以及 **`HTTP 200` 但响应体包含 `{ code: 5001, success: false }` 等业务软报错**。
+
+---
+
+## 性能基准（Chromium 158 实测）
+
+| 操作类型 | 实测耗时 |
+| :--- | :--- |
+| **四维融合扫描耗时（常规页 / 复杂 SPA 页）** | `5ms – 25ms` |
+| **守护进程本地管道通信往返（Named Pipe IPC）** | 热态 `< 2ms`（冷连接 `~10ms`） |
+| **完整单步闭环（IPC + 物理点击 + 微静默 + 因果核验 + 增量重扫）** | `~65ms`（纯前端交互） / `~165ms`（含真实异步 API 且后台挂有活跃 SSE 流） |
+| **3 步受保护微批执行（填受控输入框 + 选下拉框 + 点提交）** | 总计 `~255ms`（平均约 `85ms` / 步） |
+
+---
+
+## 快速安装
+
+### 环境要求
+- **Node.js** `>= 20.19.0`
+- 本机已安装 **Google Chrome**、**Microsoft Edge** 或 **Chromium**
+
+### 源码构建与全局注册
+
+```bash
+git clone https://github.com/kasonye/browser-pilot.git
+cd browser-pilot
+npm install
+npm run build
+npm link
+```
+
+完成后即可在任意终端直接使用 `bp`（CLI 客户端）与 `bp-mcp`（Stdio MCP 服务端）。
+
+---
+
+## 接入 AI 编程工具与 IDE
+
+### 方式一：一键自动配置（推荐）
+
+通过内置的 `bp install-skills` 可一键安装交互式测试 `SKILL.md`、防盲写脚本规则以及 MCP 服务配置（采用增量 JSON 合并，**无损保留配置文件中已有的其它 MCP 服务**）：
+
+```bash
+# 全局安装到所有受支持的 Agent（GitHub Copilot、Claude Code、Codex、OpenCode、Antigravity）
+bp install-skills --global --with-rules --with-mcp
+
+# 仅针对单一生态全局安装（例如仅配置 GitHub Copilot）
+bp install-skills --global --agent copilot --with-rules --with-mcp
+
+# 仅安装到当前项目工作区（生成 .github/、.vscode/、.agents/、.claude/ 配置）
+bp install-skills --project . --with-rules --with-mcp
+```
+
+### 方式二：手动配置 MCP
+
+#### GitHub Copilot（VS Code 与 JetBrains 全系 IDE）
+写入项目 `.vscode/mcp.json`、VS Code 用户级 `mcp.json` 或 JetBrains Copilot 全局 `mcp.json`（Windows 位于 `%LOCALAPPDATA%\github-copilot\intellij\mcp.json`，macOS / Linux 位于 `~/.config/github-copilot/intellij/mcp.json`）：
+
 ```json
 {
   "servers": {
     "browser-pilot": {
       "type": "stdio",
-      "command": "node",
-      "args": ["D:/IdeaProjects/browser-pilot/dist/mcp.js"]
+      "command": "bp-mcp",
+      "args": []
+    }
+  }
+}
+```
+*（注：若图形界面启动的 IDE 未继承终端 `PATH` 环境变量，可将 `"command"` 设为 `node` 可执行文件的绝对路径，`"args"` 设为 `["/path/to/browser-pilot/dist/mcp.js"]`；使用 `bp install-skills --with-mcp` 时会自动绑定当前机器上的绝对路径。）*
+
+#### Claude Code / Cursor / Antigravity（`mcp_config.json`）
+
+```json
+{
+  "mcpServers": {
+    "browser-pilot": {
+      "command": "bp-mcp",
+      "args": []
     }
   }
 }
 ```
 
-## 常用命令速览
+---
+
+## 三种浏览器连接与登录态复用模式
+
+1. **多角色持久化托管模式（默认）**：
+   ```bash
+   bp open http://localhost:3000 --role reviewer
+   ```
+   通过 `--remote-debugging-pipe` 启动独立窗口，Cookie 与 Storage 自动按角色保存在 `~/.browser-pilot/profiles/reviewer` 中，后续测试免重复登录，且支持同时开启多个不同角色会话同屏联测。
+2. **Chrome 144+ 原生带态秒连（`--chrome`）**：
+   在日常使用的 Chrome 地址栏打开 `chrome://inspect/#remote-debugging` 勾选开启远程调试许可后，直接执行：
+   ```bash
+   bp attach --chrome
+   ```
+3. **零重启 Chrome MV3 扩展桥接（`--ext`）**：
+   在 `chrome://extensions` 开启开发者模式，加载本仓库下的 `./extension` 目录，在需要测试的页面点击工具栏扩展图标（显示绿色 `ON` 角标），随后执行：
+   ```bash
+   bp attach --ext
+   ```
+
+---
+
+## CLI 命令参考（`bp`）
 
 ```bash
-# 1. 启动带角色持久化登录态的浏览器（或秒连本地已打开的 Chrome 144+ / MV3 扩展桥）
-bp open http://localhost:3000 --role officer
-bp attach --chrome
-bp attach --ext
+# 1. 会话与多标签管理
+bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium]
+bp attach [--chrome | --ext | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
+bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
+bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
+bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
 
-# 2. 观察页面语义树或生成带 [eN] 框标注的视觉截图
-bp obs --full
-bp obs --find "提交"
-bp obs --som ./reports/som-check.webp
+# 2. 页面感知与带标号视觉截图 (Set-of-Mark)
+bp obs [--full] [--scope <ref>] [--find <关键字>] [--som ./reports/som.webp] [-s <session>]
 
-# 3. 单步精准交互与受保护微批执行
+# 3. 单步交互与受保护微批执行
 bp act click e12
-bp act fill e5 "EA26110004" --submit
-bp act upload e42 ./attachment.pdf
-bp batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref":"e4","value":"123456"},{"op":"click","ref":"e5"}]'
+bp act fill e5 "ORD-2026-0042" --submit
+bp act select e8 "Urgent Priority"
+bp act upload e42 ./sample.pdf
+bp batch '[{"op":"fill","ref":"e3","value":"alice"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
 
-# 4. 复合断言、异常接口报文深查与导出 HTML 可视化验收报告
+# 4. 复合断言、异常接口下钻、人工协同接管与验收报告导出
 bp assert --visible "保存成功" --no-errors
 bp net --anomalies
-bp report --out ./reports/case-qa.html --export-spec ./e2e/case.spec.ts
-bp close
+bp net --req <reqId>
+bp handoff --message "请在浏览器中手动完成扫码/验证码后按回车继续"
+bp report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
 ```
+
+---
+
+## 6 原语精简版 MCP 工具列表（`bp-mcp`）
+
+| 工具名 | 功能职责 |
+| :--- | :--- |
+| `bp_session` | 会话开启（`open`）、现有浏览器附着（`attach`）、多标签切换与登录态导入导出 |
+| `bp_observe` | 获取全量/增量语义快照、局部作用域裁剪、关键字定位与 Set-of-Mark 视觉标注截图 |
+| `bp_act` | 执行单步物理动作（`click / fill / select / upload / press / drag / scroll / goto / eval`）或受保护 `steps[]` 微批序列 |
+| `bp_assert` | 断言页面可见文案、控件值/状态、URL 及零接口/控制台报错，并记入验收轨迹 |
+| `bp_telemetry` | 按请求 ID 下钻查看失败或软报错 API 的完整请求头、入参与响应报文 |
+| `bp_report` | 一键导出独立可视化 HTML 测试验收报告及标准 Playwright `.spec.ts` 回归脚本 |
+
+---
+
+## 本地开发与魔鬼靶场测试
+
+本仓库内置了一套覆盖 **9 大复杂前端陷阱**（活跃 SSE 长连接、无 ARIA 的 React Fiber 组件、`_valueTracker` 受控输入陷阱、Z-Index 遮罩与角标局部遮挡、水合间隙自动重试与死按钮 `NO_EFFECT` 检测、`HTTP 200` 业务软报错熔断、嵌套局部滚动容器、富文本 Iframe 与自定义拖拽上传、同源 `window.open` 预览弹窗）的自动化真机靶场（`tests/arena/`）：
+
+```bash
+npm run build       # 编译页面内微内核、守护进程、CLI、MCP 与 MV3 扩展
+npm run typecheck   # 运行严格 TypeScript 类型检查
+npm test            # 运行单元测试 + 9 大场景真机 Chromium 靶场基准测试
+```
+
+## 开源许可
+
+本项目基于 [MIT License](./LICENSE) 开源发布。

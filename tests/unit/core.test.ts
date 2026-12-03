@@ -34,7 +34,7 @@ describe('Incremental Structural Delta & Skill Installer Unit Tests', () => {
     ];
 
     const curr: SemanticNode[] = [
-      mockNode({ ref: 'e1', role: 'textbox', name: 'Username', value: 'officer01' }),
+      mockNode({ ref: 'e1', role: 'textbox', name: 'Username', value: 'alice01' }),
       mockNode({ ref: 'e2', role: 'button', name: 'Sign In', states: {} }),
       mockNode({ ref: 'e4', role: 'alert', name: 'Ready to submit', interactive: false }),
     ];

@@ -23,7 +23,7 @@ description: 'Drive a real live browser interactively like a human QA engineer u
 ### 1. Open or Attach Session
 \`\`\`bash
 # Launch fast persistent browser session (headed by default; add --headless for background)
-${cliCommand} open http://localhost:3000 --role officer
+${cliCommand} open http://localhost:3000 --role reviewer
 
 # Or attach directly to user's already-authenticated Chrome 144+ / Extension
 ${cliCommand} attach --chrome
@@ -41,7 +41,7 @@ ${cliCommand} obs --som ./artifacts/som-view.webp
 ### 3. Single Action & Guarded Micro-Batch
 \`\`\`bash
 ${cliCommand} act click e12
-${cliCommand} act fill e5 "EA26110004" --submit
+${cliCommand} act fill e5 "ORD-2026-0042" --submit
 ${cliCommand} act select e8 "Approve"
 ${cliCommand} act upload e42 ./sample.pdf
 

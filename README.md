@@ -1,63 +1,229 @@
 # Browser-Pilot (`bp`)
 
-**Ultra-fast, high-accuracy, zero-LLM-lock-in Native CDP Interactive Browser QA Engine for AI Agents.**
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js >= 20.19](https://img.shields.io/badge/Node.js-%3E%3D20.19-339933.svg)](https://nodejs.org/)
+[![TypeScript 5.7](https://img.shields.io/badge/TypeScript-5.7-3178C6.svg)](https://www.typescriptlang.org/)
+[![MCP Compatible](https://img.shields.io/badge/MCP-2025--03--26-059669.svg)](https://modelcontextprotocol.io/)
 
-[中文文档](./README.zh-CN.md)
+**[English](./README.md)** | **[简体中文](./README.zh-CN.md)**
 
-Browser-Pilot (`bp`) replaces fragile "write a blind test script -> crash -> edit selector -> re-run from step 1" loops with a **persistent, human-like `Observe -> Act -> Verify` engine** driven directly over Chromium's native DevTools Protocol (`--remote-debugging-pipe` & WebSockets).
+**Browser-Pilot (`bp`)** is an ultra-fast, high-accuracy, **zero-LLM-lock-in** interactive browser automation and QA verification engine built directly on the **Chrome DevTools Protocol (CDP)**.
 
-## Key Highlights
+It turns any AI coding agent (**GitHub Copilot**, **Claude Code**, **OpenAI Codex**, **OpenCode**, **Cursor**, **Antigravity**) into an interactive human-like QA engineer—replacing brittle *"write a blind test script $\rightarrow$ crash on selector $\rightarrow$ edit script $\rightarrow$ re-run from step 1"* loops with a persistent, real-time **`Observe -> Act -> Verify`** loop.
 
-- **Zero Playwright / Puppeteer Overhead**: Direct native CDP multiplexer over OS anonymous/named pipes (`stdio[3]/stdio[4]`) + `< 1ms` local Named Pipe / Unix Socket daemon IPC.
-- **4-Way Perception Fusion**: Merges `DOMSnapshot` (`paintOrders` Z-stacking) + `Accessibility.getFullAXTree` + In-Page Framework Probe (`__reactProps$`, Vue `@click`, `contenteditable`) + Set-of-Mark (`[e12]`) visual grounding.
-- **Mathematical Occlusion & Safe-Point Solver**: Automatically hides background controls blocked by modals and computes quadrant safe-click points when badges cover an element's center.
-- **Incremental Structural Delta**: Sends compact UI diffs on in-page interactions, cutting context tokens by **80%–90%**.
-- **Guarded Micro-Batching**: Execute deterministic multi-field form sequences in a single LLM turn with sub-millisecond circuit-breaker protection on unexpected modals or errors.
-- **Zero Silent Failures (`NO_EFFECT` Verifier) & Full-Stack Telemetry**: Automatically detects no-op clicks (with 1 hydration-gap auto-retry), ignores persistent SSE/WebSocket streams during adaptive `~32ms` settle, and surfaces `HTTP 4xx/5xx`, **HTTP 200 JSON Soft-API Errors** (`{ code: 5001, success: false }`), and Console exceptions on every receipt.
-- **Dual Interface (CLI + 6-Tool Lean MCP) + 1-Command Multi-Agent Skill Installer**: Works out of the box with **Claude Code**, **OpenAI Codex**, **OpenCode**, and **Antigravity**.
+---
 
-## Quick Start
+## Why Browser-Pilot?
+
+Traditional browser automation tools force AI coding agents into painful trade-offs:
+- **Blind Script Loops**: Guessing CSS/XPath selectors from source code fails repeatedly on dynamic modals, portals, hydration delays, and async state transitions.
+- **Pure Accessibility Tree Blindness**: Over 50% of real-world enterprise SPAs contain custom `<div onClick>` controls, icon buttons, or rich-text iframes without WAI-ARIA attributes—making them invisible to standard A11y-only MCP tools.
+- **Context Bloat & Latency**: Streaming 70+ MCP tool schemas and full-page DOM trees on every turn exhausts context windows and slows inference.
+- **Silent False Positives**: Standard drivers return `Success` whenever a mouse click dispatches—even if the click hit an unhydrated component, was swallowed by a backdrop, or triggered a backend `HTTP 200 { code: 5001, success: false }` soft error.
+
+Browser-Pilot solves all four at the protocol and engine level.
+
+---
+
+## Core Architecture & Capabilities
+
+```
+External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / Antigravity)
+        │
+        ├── Fast CLI (`bp`)  ──┐
+        └── 6-Tool Lean MCP  ──┴──► Named Pipe / Unix Socket Daemon (< 2ms IPC)
+                                           │
+             ┌─────────────────────────────┼─────────────────────────────┐
+             ▼                             ▼                             ▼
+   4-Way Perception Fusion      Framework-Safe Actuation      Causal & QA Telemetry
+  • DOMSnapshot (paintOrders)   • 5-Point Hit-Test & SafePt   • NO_EFFECT Click Verifier
+  • Accessibility.getFullAXTree • React _valueTracker Sync    • ~32ms Adaptive Quiescence
+  • React/Vue Fiber Probe       • Guarded Micro-Batching      • SSE / WebSocket Immunity
+  • Incremental Delta & SoM     • Virtual Scroll & Dropzone   • HTTP & JSON Soft-Error Sniff
+             │                             │                             │
+             └─────────────────────────────┼─────────────────────────────┘
+                                           ▼
+        Chromium / Chrome / Edge (--remote-debugging-pipe | Chrome 144+ Attach | MV3 Extension)
+```
+
+### 1. Native CDP Pipe Multiplexer (Zero Playwright / Puppeteer Dependency)
+- Communicates directly with Chromium over OS-level anonymous pipes (`--remote-debugging-pipe` on `stdio[3]/stdio[4]`) or WebSockets, eliminating intermediate driver protocol translation overhead.
+- Sub-2ms local daemon IPC via Windows Named Pipes (`\\.\pipe\browser-pilot-daemon-v1`) and Unix Domain Sockets.
+- Seamless handling of multi-tab `window.open` popups (auto-releasing shared-renderer `waitingForDebugger` locks) and out-of-process iframes.
+
+### 2. 4-Way Perception Fusion & Incremental Structural Diffs
+- Merges **CDP `DOMSnapshot` (`paintOrders` Z-stacking)** + **`Accessibility.getFullAXTree`** + **In-Page Framework Probe** (detecting React `__reactProps$`, Vue `@click`, `contenteditable`, and pointer heuristics even when ARIA attributes are missing) + optional **Set-of-Mark (`[e12]`)** collision-free visual badges.
+- **5-Point Blink Hit-Test & Occlusion Solver**: Automatically filters out background controls blocked by modal backdrops, and shifts click coordinates to an unoccluded quadrant when a floating badge covers an element's center.
+- **80%–90% Token Reduction**: Subsequent in-page actions emit compact **Incremental Structural Deltas** (`+added`, `~changed`, `-removed`) rather than repeating unchanged layout trees.
+
+### 3. Framework-Safe Physical Actuation & Guarded Micro-Batches
+- **Defeats React `_valueTracker` Traps**: Synchronizes native prototype setters with React internal value trackers and full physical input/keyboard event chains.
+- **Container-Aware Scrolling & Custom Dropzones**: Automatically centers off-screen rows inside nested scrollable containers (e.g., virtualized data grids) and synthesizes `DataTransfer` binary payloads for custom drag-and-drop upload zones.
+- **Guarded Micro-Batching (`bp batch`)**: Execute multi-field form sequences in a single agent turn. A built-in circuit breaker checks three safety invariants before each micro-step (`< 1ms`) and halts immediately if an unexpected modal, validation error, or API failure occurs.
+
+### 4. Post-Action Causal Verification & Full-Stack Telemetry
+- **Zero Silent No-Ops (`NO_EFFECT`)**: Verifies every interactive action caused at least one causal signal (DOM mutation, value/URL/focus change, dialog, download, or outbound network request). Automatically performs one hydration-gap retry before reporting `NO_EFFECT`.
+- **SSE-Immune Adaptive Quiescence**: Tracks only causal non-streaming `fetch/XHR` requests + two-frame `requestAnimationFrame` DOM stability (`~32ms`), never hanging on persistent `EventSource` (SSE) or `WebSocket` connections.
+- **Full-Stack Error Sniffing**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, and **HTTP 200 JSON Soft-API Errors** (e.g., `{ "code": 5001, "success": false, "message": "..." }`).
+
+---
+
+## Benchmarks (Chromium 158, Torture Test Arena)
+
+| Operation | Latency |
+| :--- | :--- |
+| **4-Way Fusion Scan (Simple Page / Complex SPA Page)** | `5ms – 25ms` |
+| **Named Pipe Daemon IPC Round-Trip** | `< 2ms` warm (`~10ms` cold) |
+| **Full Interactive Step (IPC + Click + Quiescence + Causal Verify + Delta Scan)** | `~65ms` (local UI) / `~165ms` (async API with live SSE active) |
+| **3-Step Guarded Micro-Batch (Fill Controlled Input + Select + Submit)** | `~255ms` total (`~85ms` / step) |
+
+---
+
+## Installation
+
+### Prerequisites
+- **Node.js** `>= 20.19.0`
+- **Google Chrome**, **Microsoft Edge**, or **Chromium** installed locally
+
+### Build from Source & Link Globally
 
 ```bash
+git clone https://github.com/kasonye/browser-pilot.git
+cd browser-pilot
 npm install
 npm run build
-npm link   # Exposes `bp` and `bp-mcp` globally
-
-# Install interactive QA skills, MCP & anti-blind-script rules globally for GitHub Copilot (IntelliJ/VS Code), Claude Code, Codex, OpenCode & Antigravity:
-bp install-skills --global --with-rules --with-mcp
+npm link
 ```
 
-## Core CLI Usage
+Once linked, both `bp` (CLI) and `bp-mcp` (Stdio MCP Server) are available globally.
+
+---
+
+## Agent & IDE Integration
+
+### One-Command Auto-Setup
+
+Use `bp install-skills` to automatically install the interactive QA skill (`SKILL.md`), behavioral guardrails (preventing agents from writing throwaway blind test scripts), and MCP server entries—non-destructively preserving any existing MCP servers:
 
 ```bash
-# 1. Open persistent headed browser (or attach to live Chrome 144+ / Extension)
-bp open http://localhost:3000 --role officer
-# bp attach --chrome
+# Install globally for ALL supported agents (Copilot, Claude Code, Codex, OpenCode, Antigravity)
+bp install-skills --global --with-rules --with-mcp
 
-# 2. Observe semantic tree or Set-of-Mark annotated screenshot
-bp obs --full
-bp obs --som ./reports/som.webp
+# Or target a single ecosystem (e.g., GitHub Copilot only)
+bp install-skills --global --agent copilot --with-rules --with-mcp
 
-# 3. Act step-by-step or run Guarded Micro-Batches
-bp act click e12
-bp act fill e5 "EA26110004" --submit
-bp batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref":"e4","value":"123456"},{"op":"click","ref":"e5"}]'
-
-# 4. Assert UI + zero API/Console anomalies & export visual HTML report
-bp assert --visible "Saved Successfully" --no-errors
-bp report --out ./reports/qa-report.html --export-spec ./e2e/verified.spec.ts
-bp close
+# Or install at the repository/workspace level (.github/, .vscode/, .agents/, .claude/)
+bp install-skills --project . --with-rules --with-mcp
 ```
 
-## MCP Configuration (`mcp_config.json`)
+### Manual MCP Configuration
+
+#### GitHub Copilot (VS Code & JetBrains IDEs)
+Add to `.vscode/mcp.json`, VS Code User `mcp.json`, or JetBrains Copilot `mcp.json` (`%LOCALAPPDATA%\github-copilot\intellij\mcp.json` on Windows / `~/.config/github-copilot/intellij/mcp.json` on macOS & Linux):
+
+```json
+{
+  "servers": {
+    "browser-pilot": {
+      "type": "stdio",
+      "command": "bp-mcp",
+      "args": []
+    }
+  }
+}
+```
+*(Tip: If your GUI IDE does not inherit your shell `PATH`, set `"command"` to the absolute path of `node` and `"args"` to `["/absolute/path/to/browser-pilot/dist/mcp.js"]`—`bp install-skills --with-mcp` resolves this automatically.)*
+
+#### Claude Code / Cursor / Antigravity (`mcp_config.json`)
 
 ```json
 {
   "mcpServers": {
     "browser-pilot": {
-      "command": "node",
-      "args": ["D:/IdeaProjects/browser-pilot/dist/mcp.js"]
+      "command": "bp-mcp",
+      "args": []
     }
   }
 }
 ```
+
+---
+
+## Attaching to an Already-Logged-In Browser
+
+Browser-Pilot supports three connection modes:
+
+1. **Managed Persistent Role Profiles (Default)**:
+   ```bash
+   bp open http://localhost:3000 --role reviewer
+   ```
+   Launches a dedicated Chromium window via `--remote-debugging-pipe` with cookies and storage persisted under `~/.browser-pilot/profiles/reviewer`.
+2. **Chrome 144+ Native Live Attach (`--chrome`)**:
+   Enable **Allow remote debugging for this browser instance** once at `chrome://inspect/#remote-debugging`, then run:
+   ```bash
+   bp attach --chrome
+   ```
+3. **Zero-Restart Chrome MV3 Extension Bridge (`--ext`)**:
+   Load the unpacked extension from `./extension` in `chrome://extensions` (Developer Mode), click the **Browser-Pilot** toolbar icon on any active tab (`ON` badge appears), and run:
+   ```bash
+   bp attach --ext
+   ```
+
+---
+
+## CLI Reference (`bp`)
+
+```bash
+# Session & Tab Management
+bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium]
+bp attach [--chrome | --ext | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
+bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
+bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
+bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
+
+# 4-Way Perception & Set-of-Mark Visuals
+bp obs [--full] [--scope <ref>] [--find <query>] [--som ./artifacts/som.webp] [-s <session>]
+
+# Single-Step Actuation & Guarded Micro-Batching
+bp act click e12
+bp act fill e5 "ORD-2026-0042" --submit
+bp act select e8 "Urgent Priority"
+bp act upload e42 ./sample.pdf
+bp batch '[{"op":"fill","ref":"e3","value":"alice"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
+
+# Full-Stack Assertions, Network Payload Inspection & Reports
+bp assert --visible "Saved Successfully" --no-errors
+bp net --anomalies
+bp net --req <reqId>
+bp handoff --message "Complete SSO/2FA in browser, then press Enter to continue"
+bp report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
+```
+
+---
+
+## Lean 6-Tool MCP Surface (`bp-mcp`)
+
+Instead of polluting the model context with dozens of granular tools, `bp-mcp` exposes **6 high-cohesion primitives**:
+
+| Tool | Purpose |
+| :--- | :--- |
+| `bp_session` | `open`, `attach`, `list`, `tabs`, `switch_tab`, `new_tab`, `save_state`, `load_state`, `close` |
+| `bp_observe` | Full or incremental semantic snapshot, text search, scope filtering, Set-of-Mark (`[eN]`) screenshot |
+| `bp_act` | Single physical action (`click`, `fill`, `select`, `upload`, `press`, `drag`, `scroll`, `goto`, `eval`) or guarded `steps[]` micro-batch |
+| `bp_assert` | Multi-dimensional UI + URL + zero HTTP/Soft-API/Console error checkpoint verification |
+| `bp_telemetry` | Drill down into failed or soft-error API request/response headers & payloads |
+| `bp_report` | Export standalone visual HTML verification report and/or Playwright `.spec.ts` regression test |
+
+---
+
+## Development & Testing
+
+```bash
+npm run build       # Bundle in-page micro-kernel + daemon + CLI + MCP + MV3 extension
+npm run typecheck   # Strict TypeScript compiler check
+npm test            # Run unit tests + 9-scenario live Chromium Torture Test Arena
+```
+
+## License
+
+Released under the [MIT License](./LICENSE).

@@ -21,7 +21,7 @@ const TOOLS_DEFINITION = [
         },
         sessionId: { type: 'string', description: 'Session identifier (default: "default")' },
         url: { type: 'string', description: 'Initial URL for open or new_tab' },
-        role: { type: 'string', description: 'Persistent profile role name (e.g. "admin", "officer")' },
+        role: { type: 'string', description: 'Persistent profile role name (e.g. "admin", "reviewer")' },
         headless: { type: 'boolean', description: 'Run headless (default false so user can watch live)' },
         attachMode: { type: 'string', enum: ['chrome-auto', 'extension', 'cdp-url'] },
         cdpUrl: { type: 'string' },

@@ -50,7 +50,7 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
 
   it('Scenario 2: Discovers & clicks non-ARIA React Fiber <div onClick> (__reactProps$)', async () => {
     const snap = await session.observe({ full: true });
-    const fiberNode = snap.nodes.find((n) => n.name === 'Quick Approve Case');
+    const fiberNode = snap.nodes.find((n) => n.name === 'Quick Approve Item');
     expect(fiberNode).toBeDefined();
     expect(fiberNode!.interactive).toBe(true);
     expect(fiberNode!.interactiveSource).toBe('react');
@@ -63,7 +63,7 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
 
   it('Scenario 3: Defeats React _valueTracker controlled input trap & Guarded Micro-Batch execution', async () => {
     const snap = await session.observe({ full: true });
-    const refInput = snap.nodes.find((n) => n.name === 'Case Reference');
+    const refInput = snap.nodes.find((n) => n.name === 'Order Reference');
     const prioSelect = snap.nodes.find((n) => n.tag === 'select');
     const submitBtn = snap.nodes.find((n) => n.name === 'Submit Controlled');
 
@@ -72,7 +72,7 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     expect(submitBtn).toBeDefined();
 
     const batchReceipt = await session.batch([
-      { op: 'fill', ref: refInput!.ref, value: 'EA26110004' },
+      { op: 'fill', ref: refInput!.ref, value: 'ORD-2026-0042' },
       { op: 'select', ref: prioSelect!.ref, value: 'Urgent Priority' },
       { op: 'click', ref: submitBtn!.ref },
     ]);
@@ -84,7 +84,7 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     expect(batchReceipt.completedSteps).toBe(3);
     console.log(`[Benchmark] 3-Step Guarded Micro-Batch Total Time: ${batchReceipt.durationMs}ms`);
 
-    const check = await session.assert({ visibleText: 'SUBMITTED:EA26110004:urgent' });
+    const check = await session.assert({ visibleText: 'SUBMITTED:ORD-2026-0042:urgent' });
     expect(check.passed).toBe(true);
   });
 
@@ -171,7 +171,7 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
 
   it('Scenario 8: Same-origin Rich-Text Iframe fill, Custom Dropzone PDF upload, HTML Report & Daemon/MCP E2E', async () => {
     const snap = await session.observe({ full: true });
-    const rteNode = snap.nodes.find((n) => n.name === 'Case Memo Editor')!;
+    const rteNode = snap.nodes.find((n) => n.name === 'Rich Memo Editor')!;
     const dropzone = snap.nodes.find((n) => n.name === 'Attachment Dropzone')!;
     expect(rteNode).toBeDefined();
     expect(dropzone).toBeDefined();
