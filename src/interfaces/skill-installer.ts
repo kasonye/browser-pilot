@@ -50,9 +50,18 @@ ${cliCommand} act upload e42 ./sample.pdf
 ${cliCommand} batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
 \`\`\`
 
-### 4. Assert, Inspect API Payloads & Export Report
+### 4. Assert, Fault Chaos Mocking, Emulation & Export Report
 \`\`\`bash
-${cliCommand} assert --visible "Saved Successfully" --no-errors
+# Assert UI state + zero API/Console errors + zero UI rendering smells (--clean-ui)
+${cliCommand} assert --visible "Saved Successfully" --no-errors --clean-ui
+
+# Live network fault chaos & retry testing (--once auto-expires after 1 hit!)
+${cliCommand} mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once
+${cliCommand} unmock all
+
+# 1-command responsive mobile / dark-mode / offline / timezone emulation
+${cliCommand} emulate --device mobile --color dark --timezone Asia/Tokyo
+
 ${cliCommand} net --anomalies
 ${cliCommand} net --req <reqId>
 ${cliCommand} report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts

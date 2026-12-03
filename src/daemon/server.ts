@@ -312,6 +312,9 @@ export class DaemonServer {
         await this.requireSession(sid).loadStorageState(p.filePath ?? 'auth-state.json');
         return { loaded: true };
 
+      case 'session.emulate':
+        return this.requireSession(sid).emulate(p);
+
       case 'observe':
         return this.requireSession(sid).observe(p as SnapshotOptions);
 
@@ -323,6 +326,15 @@ export class DaemonServer {
 
       case 'assert':
         return this.requireSession(sid).assert(p as AssertOptions);
+
+      case 'network.mock':
+        return this.requireSession(sid).addMock(p as any);
+
+      case 'network.unmock':
+        return { removed: await this.requireSession(sid).removeMocks(p.idOrAll) };
+
+      case 'network.mocks':
+        return this.requireSession(sid).listMocks();
 
       case 'telemetry.inspect':
         return this.requireSession(sid).inspectNetwork({

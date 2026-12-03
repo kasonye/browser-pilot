@@ -89,6 +89,19 @@ export interface SnapshotOptions {
   noFold?: boolean;
 }
 
+export type UiAnomalyKind =
+  | 'dirty_template_text'
+  | 'broken_image'
+  | 'horizontal_overflow'
+  | 'button_overlap';
+
+export interface UiAnomaly {
+  kind: UiAnomalyKind;
+  detail: string;
+  bpId?: number;
+  ref?: string;
+}
+
 export interface SnapshotResult {
   mode: 'full' | 'delta';
   url: string;
@@ -102,6 +115,7 @@ export interface SnapshotResult {
   activeModalRef?: string;
   focusedRef?: string;
   nodes: SemanticNode[];
+  uiAnomalies?: UiAnomaly[];
   delta?: SnapshotDelta;
   somImagePath?: string;
   formatted: string;

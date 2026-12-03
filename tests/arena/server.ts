@@ -4,11 +4,13 @@ const ARENA_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Browser-Pilot Torture Arena</title>
   <style>
     * { box-sizing: border-box; font-family: system-ui, sans-serif; }
     body { margin: 0; padding: 16px; background: #f8fafc; color: #0f172a; }
     .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
     .panel { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; }
     h2 { margin: 0 0 8px; font-size: 15px; }
     .btn { padding: 6px 12px; border-radius: 4px; border: 1px solid #64748b; background: #e2e8f0; cursor: pointer; margin-right: 6px; }
@@ -115,6 +117,18 @@ const ARENA_HTML = `<!DOCTYPE html>
         <div id="large-table-host"></div>
       </div>
     </section>
+
+    <!-- 9. v0.4 Native File Input & UI Smell Hygiene Lab -->
+    <section class="panel">
+      <h2>9. Native File Stream &amp; UI Smell Lab</h2>
+      <input id="native-file-input" type="file" aria-label="Native File Picker" />
+      <span id="native-file-result">native-file:none</span>
+      <div style="margin-top:8px;">
+        <button id="inject-smells-btn" class="btn">Inject UI Smells</button>
+        <button id="clear-smells-btn" class="btn">Clear UI Smells</button>
+        <div id="smells-host"></div>
+      </div>
+    </section>
   </div>
 
   <!-- Modal Overlay -->
@@ -217,9 +231,15 @@ const ARENA_HTML = `<!DOCTYPE html>
     });
 
     document.getElementById('valid-api-btn').addEventListener('click', async () => {
-      const r = await fetch('/api/healthy');
-      const data = await r.json();
-      document.getElementById('api-ui-status').textContent = 'healthy:' + data.data;
+      try {
+        const r = await fetch('/api/healthy');
+        const data = await r.json();
+        document.getElementById('api-ui-status').textContent = r.ok
+          ? 'healthy:' + data.data
+          : 'http_err:' + r.status + ':' + (data.error || '');
+      } catch (err) {
+        document.getElementById('api-ui-status').textContent = 'net_aborted';
+      }
     });
 
     // 7. Rich-Text Same-Origin Iframe Setup
@@ -347,6 +367,28 @@ const ARENA_HTML = `<!DOCTYPE html>
       }
       rowsHtml += '</tbody></table><button id="next-page-btn" class="btn">Next Page &gt;</button>';
       document.getElementById('large-table-host').innerHTML = rowsHtml;
+    });
+
+    // 14. Native <input type="file"> & UI Smell Lab
+    document.getElementById('native-file-input').addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      document.getElementById('native-file-result').textContent = f
+        ? 'NATIVE_FILE:' + f.name + ':' + f.size
+        : 'native-file:none';
+    });
+
+    document.getElementById('inject-smells-btn').addEventListener('click', () => {
+      document.getElementById('smells-host').innerHTML =
+        '<div style="margin-top:6px;">Invoice Total: $NaN — Customer: [object Object]</div>' +
+        '<img src="/missing-404-badge.png" alt="Broken Badge" style="width:42px;height:42px;display:inline-block;" />' +
+        '<div style="position:relative;height:36px;margin-top:4px;">' +
+          '<button class="btn" style="position:absolute;left:0;top:0;width:110px;height:32px;">Overlap Alpha</button>' +
+          '<button class="btn" style="position:absolute;left:12px;top:1px;width:110px;height:32px;">Overlap Beta</button>' +
+        '</div>';
+    });
+
+    document.getElementById('clear-smells-btn').addEventListener('click', () => {
+      document.getElementById('smells-host').innerHTML = '';
     });
   </script>
 </body>

@@ -102,6 +102,7 @@ export class PerceptionEngine {
       mutationSeq: 0,
       lastMutationTs: 0,
       nodes: [],
+      uiAnomalies: [],
     };
 
     // Step 2: Parallel CDP DOMSnapshot (paintOrders + backendNodeId) & Accessibility.getFullAXTree
@@ -319,6 +320,13 @@ export class PerceptionEngine {
 
     const scanDurationMs = Math.round((performance.now() - startTime) * 10) / 10;
 
+    const uiAnomalies = (probeData.uiAnomalies ?? []).map((ua) => ({
+      kind: ua.kind,
+      detail: ua.detail,
+      bpId: ua.bpId,
+      ref: ua.bpId ? bpIdToRefLocal.get(ua.bpId) : undefined,
+    }));
+
     const partialResult: Omit<SnapshotResult, 'formatted'> = {
       mode: useDelta ? 'delta' : 'full',
       url: probeData.url,
@@ -332,6 +340,7 @@ export class PerceptionEngine {
       activeModalRef,
       focusedRef,
       nodes: semanticNodes,
+      ...(uiAnomalies.length > 0 ? { uiAnomalies } : {}),
       delta,
       somImagePath,
     };

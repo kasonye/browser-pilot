@@ -337,4 +337,89 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     const searchSnap = await session.observe({ find: 'Record Item 25' });
     expect(searchSnap.formatted).toContain('Record Item 25');
   });
+
+  it('Scenario 14 (v0.4): Live Network Fault Chaos (--once 503 auto-expiry & retry recovery)', async () => {
+    const snap = await session.observe({ full: true });
+    const healthyBtn = snap.nodes.find((n) => n.name === 'Ping Healthy API')!;
+
+    // Inject transient 1-shot 503 chaos fault on /api/healthy
+    const rule = await session.addMock({
+      urlPattern: '*/api/healthy',
+      status: 503,
+      body: JSON.stringify({ error: 'service_overloaded' }),
+      times: 1,
+    });
+    expect(rule.id).toContain('mock_');
+    expect(session.listMocks()).toHaveLength(1);
+
+    // Click #1 hits the 503 chaos fault
+    const firstClick = await session.act({ op: 'click', ref: healthyBtn.ref });
+    expect(firstClick.status).toBe('HTTP_ERROR_DETECTED');
+    const errCheck = await session.assert({ visibleText: 'http_err:503:service_overloaded' });
+    expect(errCheck.passed).toBe(true);
+
+    // Rule had times: 1, so listMocks() must now be empty automatically!
+    expect(session.listMocks()).toHaveLength(0);
+
+    // Click #2 automatically falls through to real backend 200 OK ("pong")!
+    const retryClick = await session.act({ op: 'click', ref: healthyBtn.ref });
+    expect(retryClick.ok).toBe(true);
+    expect(retryClick.status).toBe('OK');
+    const okCheck = await session.assert({ visibleText: 'healthy:pong' });
+    expect(okCheck.passed).toBe(true);
+  });
+
+  it('Scenario 15 (v0.4): Zero-LLM-Token UI Smell Scanner (dirty text, broken image, button overlap) & --clean-ui assertion', async () => {
+    // Clean baseline should pass noUiAnomalies
+    const cleanAssert = await session.assert({ noUiAnomalies: true });
+    expect(cleanAssert.passed).toBe(true);
+
+    const snap = await session.observe({ full: true });
+    const injectBtn = snap.nodes.find((n) => n.name === 'Inject UI Smells')!;
+    const clearBtn = snap.nodes.find((n) => n.name === 'Clear UI Smells')!;
+
+    await session.act({ op: 'click', ref: injectBtn.ref });
+    // Wait briefly for 404 image onerror completion
+    await session.act({ op: 'wait', value: '80', expectEffect: false });
+
+    const dirtySnap = await session.observe({ full: true });
+    const kinds = new Set((dirtySnap.uiAnomalies ?? []).map((a) => a.kind));
+    expect(kinds.has('dirty_template_text')).toBe(true);
+    expect(kinds.has('broken_image')).toBe(true);
+    expect(kinds.has('button_overlap')).toBe(true);
+    expect(dirtySnap.formatted).toContain('[UI Anomalies]');
+
+    const failAssert = await session.assert({ noUiAnomalies: true });
+    expect(failAssert.passed).toBe(false);
+
+    // Clean up UI smells and re-verify
+    await session.act({ op: 'click', ref: clearBtn.ref });
+    const restoredAssert = await session.assert({ noUiAnomalies: true });
+    expect(restoredAssert.passed).toBe(true);
+  });
+
+  it('Scenario 16 (v0.4): 1-Command Multi-Dimensional Environment Emulation (Mobile + Dark Mode + Timezone)', async () => {
+    await session.emulate({
+      device: 'mobile',
+      colorScheme: 'dark',
+      timezoneId: 'Asia/Tokyo',
+    });
+
+    const evalRes = await session.act({
+      op: 'eval',
+      value: `({
+        width: window.innerWidth,
+        dark: window.matchMedia('(prefers-color-scheme: dark)').matches,
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone
+      })`,
+    });
+    expect(evalRes.evalResult).toEqual({
+      width: 390,
+      dark: true,
+      tz: 'Asia/Tokyo',
+    });
+
+    // Restore desktop preset
+    await session.emulate({ device: 'desktop', colorScheme: 'light' });
+  });
 });

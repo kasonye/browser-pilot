@@ -62,10 +62,11 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
 - **Guarded Micro-Batching with Semantic `ref` Self-Healing**: Execute multi-field form sequences in a single agent turn. Automatically heals detached `ref`s across React subtree unmount/remount cycles via semantic fingerprints, while a sub-millisecond circuit breaker halts immediately on unexpected modals or API errors.
 - **Live Action Laser Cursor & Ripple HUD**: In headed mode, renders a zero-interference animated laser pointer, click ripple, and step status pill so humans watching live can follow every action clearly (automatically hidden during screenshots).
 
-### 4. Post-Action Causal Verification & Full-Stack Telemetry
+### 4. Post-Action Causal Verification, Live Fault Chaos & UI Hygiene Scanner
 - **Zero Silent No-Ops (`NO_EFFECT`)**: Verifies every interactive action caused at least one causal signal (DOM mutation, value/URL/focus change, dialog, download, or outbound network request). Automatically performs one hydration-gap retry before reporting `NO_EFFECT`.
 - **Spinner & SSE-Immune Adaptive Quiescence**: Tracks causal non-streaming `fetch/XHR` requests + transient loading spinners (`[aria-busy="true"]`, `.spinner-border`, `.ant-spin-spinning`) + two-frame `requestAnimationFrame` DOM stability (`~32ms`), never hanging on persistent `EventSource` (SSE) or `WebSocket` connections.
-- **Full-Stack Error Sniffing**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, and **HTTP 200 JSON Soft-API Errors** (e.g., `{ "code": 5001, "success": false, "message": "..." }`).
+- **Full-Stack Error Sniffing & Zero-Token UI Smell Scanner**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, **HTTP 200 JSON Soft-API Errors**, and automatic `< 1.5ms` frontend rendering smell detection (`undefined` / `NaN` / `[object Object]` / `Invalid Date` template leaks, broken `<img>` assets, unintended horizontal page overflow, and overlapping buttons).
+- **Dual-Engine Live Network Mocking & Fault Chaos (`bp mock`)**: Dynamically intercept routes across both Chromium CDP and Firefox WebDriver BiDi to simulate `503` outages, network aborts, latency spikes, and `--once` single-shot transient failures for automatic retry verification—plus 1-command responsive mobile, dark-mode, offline, timezone, and locale emulation (`bp emulate`).
 
 ---
 
@@ -175,15 +176,16 @@ Browser-Pilot supports three connection modes:
 ## CLI Reference (`bp`)
 
 ```bash
-# Session & Tab Management (Chrome / Edge / Chromium / Firefox)
+# Session, Device Emulation & Tab Management (Chrome / Edge / Chromium / Firefox)
 bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
 bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
+bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>]
 bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
 bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
 bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
 
 # 4-Way Perception & Set-of-Mark Visuals
-bp obs [--full] [--scope <ref>] [--find <query>] [--som ./artifacts/som.webp] [-s <session>]
+bp obs [--full] [--no-fold] [--scope <ref>] [--find <query>] [--som ./artifacts/som.webp] [-s <session>]
 
 # Single-Step Actuation & Guarded Micro-Batching
 bp act click e12
@@ -192,8 +194,10 @@ bp act select e8 "Urgent Priority"
 bp act upload e42 ./sample.pdf
 bp batch '[{"op":"fill","ref":"e3","value":"alice"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
 
-# Full-Stack Assertions, Network Payload Inspection & Reports
-bp assert --visible "Saved Successfully" --no-errors
+# Live Network Fault Chaos, Full-Stack Assertions & Reports
+bp mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once
+bp unmock all
+bp assert --visible "Saved Successfully" --no-errors --clean-ui
 bp net --anomalies
 bp net --req <reqId>
 bp handoff --message "Complete SSO/2FA in browser, then press Enter to continue"
@@ -208,11 +212,11 @@ Instead of polluting the model context with dozens of granular tools, `bp-mcp` e
 
 | Tool | Purpose |
 | :--- | :--- |
-| `bp_session` | `open`, `attach`, `list`, `tabs`, `switch_tab`, `new_tab`, `save_state`, `load_state`, `close` |
-| `bp_observe` | Full or incremental semantic snapshot, text search, scope filtering, Set-of-Mark (`[eN]`) screenshot |
+| `bp_session` | `open`, `attach`, `emulate` (mobile/dark/offline/timezone/locale), `list`, `tabs`, `switch_tab`, `new_tab`, `save_state`, `load_state`, `close` |
+| `bp_observe` | Full or incremental semantic snapshot (with automatic `[UI Anomalies]` detection), text search, scope filtering, Set-of-Mark (`[eN]`) screenshot |
 | `bp_act` | Single physical action (`click`, `fill`, `select`, `upload`, `press`, `drag`, `scroll`, `goto`, `eval`) or guarded `steps[]` micro-batch |
-| `bp_assert` | Multi-dimensional UI + URL + zero HTTP/Soft-API/Console error checkpoint verification |
-| `bp_telemetry` | Drill down into failed or soft-error API request/response headers & payloads |
+| `bp_assert` | Multi-dimensional UI + URL + zero HTTP/Soft-API/Console errors + `noUiAnomalies` clean-UI checkpoint verification |
+| `bp_telemetry` | Inspect failed/soft-error API payloads OR inject/clear live network mocks & `--once` fault chaos rules |
 | `bp_report` | Export standalone visual HTML verification report and/or Playwright `.spec.ts` regression test |
 
 ---
@@ -222,7 +226,7 @@ Instead of polluting the model context with dozens of granular tools, `bp-mcp` e
 ```bash
 npm run build       # Bundle in-page micro-kernel + daemon + CLI + MCP + MV3 extension
 npm run typecheck   # Strict TypeScript compiler check
-npm test            # Run unit tests + 9-scenario live Chromium Torture Test Arena
+npm test            # Run unit tests + 16-scenario Chromium CDP & 7-scenario Firefox BiDi Torture Suites
 ```
 
 ## License

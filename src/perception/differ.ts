@@ -26,6 +26,13 @@ export function formatSnapshotText(
     lines.push(`[SoM Visual] ${result.somImagePath}`);
   }
 
+  if (result.uiAnomalies && result.uiAnomalies.length > 0) {
+    lines.push(`[UI Anomalies] ${result.uiAnomalies.length} rendering smell(s) detected:`);
+    for (const ua of result.uiAnomalies.slice(0, 6)) {
+      lines.push(`  ! [${ua.kind}]${ua.ref ? ` (${ua.ref})` : ''} ${ua.detail}`);
+    }
+  }
+
   if (options?.find) {
     const query = options.find.toLowerCase();
     const matched = result.nodes.filter(

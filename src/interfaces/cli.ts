@@ -2,13 +2,53 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 import { DaemonClient } from '../daemon/client.js';
 import { BpError } from '../protocol/errors.js';
-import type { ActionCommand, ActionOp, AssertOptions, NetworkRecord } from '../protocol/ipc.js';
+import type {
+  ActionCommand,
+  ActionOp,
+  AssertOptions,
+  EmulationOptions,
+  MockRuleInfo,
+  MockRuleInput,
+  NetworkRecord,
+} from '../protocol/ipc.js';
 import { installAgentSkills } from './skill-installer.js';
 
 interface ParsedArgs {
   positionals: string[];
   flags: Record<string, string | boolean | string[]>;
 }
+
+const BOOLEAN_FLAGS = new Set([
+  'headless',
+  'full',
+  'f',
+  'no-fold',
+  'submit',
+  'shot',
+  'no-verify',
+  'no-errors',
+  'no-net-errors',
+  'no-console-errors',
+  'clean-ui',
+  'no-ui-anomalies',
+  'anomalies',
+  'clear',
+  'once',
+  'abort',
+  'offline',
+  'online',
+  'all',
+  'json',
+  'global',
+  'g',
+  'with-rules',
+  'with-mcp',
+  'chrome',
+  'ext',
+  'firefox',
+  'help',
+  'h',
+]);
 
 function parseArgv(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
@@ -25,7 +65,7 @@ function parseArgv(argv: string[]): ParsedArgs {
       } else {
         const k = arg.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith('-')) {
+        if (!BOOLEAN_FLAGS.has(k) && next && !next.startsWith('-')) {
           flags[k] = next;
           i++;
         } else {
@@ -39,7 +79,7 @@ function parseArgv(argv: string[]): ParsedArgs {
       } else {
         const k = arg.slice(1);
         const next = argv[i + 1];
-        if (next && !next.startsWith('-')) {
+        if (!BOOLEAN_FLAGS.has(k) && next && !next.startsWith('-')) {
           flags[k] = next;
           i++;
         } else {
@@ -67,15 +107,18 @@ function boolFlag(flags: ParsedArgs['flags'], ...keys: string[]): boolean {
 }
 
 function printHelp(): void {
-  console.log(`Browser-Pilot (bp) — Native CDP Interactive Browser QA Engine
+  console.log(`Browser-Pilot (bp) — Dual-Engine (CDP + Firefox BiDi) Interactive Browser QA Engine
 
 Usage:
   bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
   bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
-  bp obs [--full] [--scope <ref>] [--find <text>] [--som <file.webp>] [-s <session>]
+  bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>]
+  bp obs [--full] [--no-fold] [--scope <ref>] [--find <text>] [--som <file.webp>] [-s <session>]
   bp act <op> [ref] [value] [--submit] [--shot] [--note <stepDesc>] [-s <session>]
   bp batch '<jsonStepsArray>' | --file <steps.json> [-s <session>]
-  bp assert [--visible <text>] [--hidden <text>] [--ref <eN>] [--val <str>] [--state <st>] [--no-errors]
+  bp assert [--visible <text>] [--hidden <text>] [--ref <eN>] [--val <str>] [--state <st>] [--no-errors] [--clean-ui]
+  bp mock <urlPattern> [--method <M>] [--status <code|503>] [--body <str>] [--delay <ms>] [--abort] [--once | --times <N>]
+  bp unmock [idOrPatternOrAll] | bp mocks [-s <session>]
   bp net [--last <N>] [--req <reqId>] [--anomalies] [--clear] [-s <session>]
   bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
   bp state-save [file.json] | bp state-load <file.json> [-s <session>]
@@ -319,11 +362,79 @@ async function main(): Promise<void> {
         urlIncludes: strFlag(flags, 'url'),
         noNetworkErrors: boolFlag(flags, 'no-errors', 'no-net-errors'),
         noConsoleErrors: boolFlag(flags, 'no-errors', 'no-console-errors'),
+        noUiAnomalies: boolFlag(flags, 'clean-ui', 'no-ui-anomalies'),
         note: strFlag(flags, 'note'),
       };
       const res = await client.call('assert', opts as Record<string, unknown>, sessionId);
       output(res, res.formatted);
       if (!res.passed) process.exitCode = 1;
+      break;
+    }
+
+    case 'emulate': {
+      const opts: EmulationOptions = {
+        device: strFlag(flags, 'device') as any,
+        colorScheme: strFlag(flags, 'color', 'color-scheme') as any,
+        offline: boolFlag(flags, 'offline') ? true : boolFlag(flags, 'online') ? false : undefined,
+        timezoneId: strFlag(flags, 'timezone', 'tz'),
+        locale: strFlag(flags, 'locale'),
+      };
+      const res = await client.call('session.emulate', opts as Record<string, unknown>, sessionId);
+      output(res, `[Emulate] Applied environment overrides: ${JSON.stringify(res)}`);
+      break;
+    }
+
+    case 'mock': {
+      const urlPattern = positionals[1] ?? strFlag(flags, 'url');
+      if (!urlPattern) {
+        throw new BpError('INVALID_PARAMS', 'bp mock requires <urlPattern> (e.g. bp mock "*/api/pay" --status 503 --once)');
+      }
+      const rule: MockRuleInput = {
+        urlPattern,
+        method: strFlag(flags, 'method'),
+        status: strFlag(flags, 'status') ? Number(strFlag(flags, 'status')) : 200,
+        body: strFlag(flags, 'body'),
+        contentType: strFlag(flags, 'content-type', 'type'),
+        delayMs: strFlag(flags, 'delay') ? Number(strFlag(flags, 'delay')) : undefined,
+        abortError: boolFlag(flags, 'abort'),
+        times: boolFlag(flags, 'once')
+          ? 1
+          : strFlag(flags, 'times')
+            ? Number(strFlag(flags, 'times'))
+            : undefined,
+      };
+      const res = await client.call<MockRuleInfo>('network.mock', rule as unknown as Record<string, unknown>, sessionId);
+      output(
+        res,
+        `[Mock Added] ${res.id}: ${res.method ?? 'ANY'} ${res.urlPattern} -> ${
+          res.abortError ? 'ABORT' : `HTTP ${res.status}`
+        }${res.delayMs ? ` (+${res.delayMs}ms)` : ''}${res.times ? ` [times=${res.times}]` : ''}`
+      );
+      break;
+    }
+
+    case 'unmock': {
+      const idOrAll = positionals[1] ?? 'all';
+      const res = await client.call<{ removed: string[] }>('network.unmock', { idOrAll }, sessionId);
+      output(res, `[Mock Removed] ${res.removed.join(', ') || 'none'}`);
+      break;
+    }
+
+    case 'mocks': {
+      const rules = await client.call<MockRuleInfo[]>('network.mocks', {}, sessionId);
+      output(
+        rules,
+        rules.length === 0
+          ? '[Mocks] No active network mock rules.'
+          : rules
+              .map(
+                (r) =>
+                  `- [${r.id}] ${r.method ?? 'ANY'} ${r.urlPattern} -> ${
+                    r.abortError ? 'ABORT' : `HTTP ${r.status}`
+                  } (hits=${r.hitCount}${r.times ? `/${r.times}` : ''})`
+              )
+              .join('\n')
+      );
       break;
     }
 

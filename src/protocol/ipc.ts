@@ -137,7 +137,34 @@ export interface AssertOptions {
   urlIncludes?: string;
   noNetworkErrors?: boolean;
   noConsoleErrors?: boolean;
+  noUiAnomalies?: boolean;
   note?: string;
+}
+
+export interface MockRuleInput {
+  urlPattern: string;
+  method?: string;
+  status?: number;
+  body?: string;
+  contentType?: string;
+  headers?: Record<string, string>;
+  delayMs?: number;
+  abortError?: boolean;
+  times?: number;
+}
+
+export interface MockRuleInfo extends MockRuleInput {
+  id: string;
+  hitCount: number;
+}
+
+export interface EmulationOptions {
+  device?: 'desktop' | 'tablet' | 'mobile';
+  viewport?: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
+  colorScheme?: 'dark' | 'light' | 'no-preference';
+  offline?: boolean;
+  timezoneId?: string;
+  locale?: string;
 }
 
 export interface AssertResult {
@@ -185,10 +212,14 @@ export type DaemonMethod =
   | 'session.newTab'
   | 'session.saveState'
   | 'session.loadState'
+  | 'session.emulate'
   | 'observe'
   | 'act'
   | 'batch'
   | 'assert'
+  | 'network.mock'
+  | 'network.unmock'
+  | 'network.mocks'
   | 'telemetry.inspect'
   | 'telemetry.clear'
   | 'report.export';

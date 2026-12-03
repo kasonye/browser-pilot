@@ -46,6 +46,12 @@ export interface RawProbedNode {
   };
 }
 
+export interface RawUiAnomaly {
+  kind: 'dirty_template_text' | 'broken_image' | 'horizontal_overflow' | 'button_overlap';
+  detail: string;
+  bpId?: number;
+}
+
 export interface InPageScanPayload {
   url: string;
   title: string;
@@ -56,6 +62,7 @@ export interface InPageScanPayload {
   activeModalBpId?: number;
   focusedBpId?: number;
   nodes: RawProbedNode[];
+  uiAnomalies: RawUiAnomaly[];
 }
 
 declare global {
@@ -746,6 +753,7 @@ class BrowserPilotInPageRuntime {
     };
 
     visitRoot(document, document, { x: 0, y: 0 }, 0, undefined);
+    const uiAnomalies = this.detectUiAnomalies(nodes, vw, activeModalBpId);
 
     return {
       url: location.href,
@@ -757,7 +765,109 @@ class BrowserPilotInPageRuntime {
       activeModalBpId,
       focusedBpId,
       nodes,
+      uiAnomalies,
     };
+  }
+
+  /**
+   * Zero-LLM-Token UI Smell & Rendering Hygiene Scanner (< 1.5ms):
+   * Catches dirty template interpolations (undefined / NaN / [object Object] / Invalid Date),
+   * broken <img> tags, unintended full-page horizontal scrollbars, and colliding buttons.
+   */
+  private detectUiAnomalies(
+    nodes: RawProbedNode[],
+    vw: number,
+    activeModalBpId?: number
+  ): RawUiAnomaly[] {
+    const anomalies: RawUiAnomaly[] = [];
+    const dirtyRegex = /(?:^|[\s:：=,(])(\[object Object\]|Invalid Date|undefined|NaN)(?:$|[\s,.)!])/;
+
+    for (const n of nodes) {
+      if (n.occluded || n.tag === 'code' || n.tag === 'pre' || n.tag === 'script') continue;
+      const sample = n.name || '';
+      const m = dirtyRegex.exec(sample);
+      if (m && anomalies.length < 10) {
+        anomalies.push({
+          kind: 'dirty_template_text',
+          detail: `Visible dirty value "${m[1]}" in <${n.tag}> "${sample.slice(0, 60)}"`,
+          bpId: n.bpId,
+        });
+      }
+    }
+
+    // Check broken images
+    const imgs = document.images;
+    for (let i = 0; i < imgs.length && anomalies.length < 12; i++) {
+      const img = imgs[i];
+      const rawSrc = img.getAttribute('src');
+      if (!rawSrc || rawSrc.startsWith('data:')) continue;
+      if (img.complete && img.naturalWidth === 0) {
+        const st = getComputedStyle(img);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+        const r = img.getBoundingClientRect();
+        if (r.width >= 10 && r.height >= 10) {
+          anomalies.push({
+            kind: 'broken_image',
+            detail: `Broken <img> (naturalWidth=0) src="${rawSrc.slice(0, 80)}"`,
+            bpId: this.getOrAssignId(img),
+          });
+        }
+      }
+    }
+
+    // Check unintended page-level horizontal scrollbar leak
+    const docEl = document.documentElement;
+    if (docEl && document.body && docEl.scrollWidth > vw + 20) {
+      const docOx = getComputedStyle(docEl).overflowX;
+      const bodyOx = getComputedStyle(document.body).overflowX;
+      if (docOx !== 'hidden' && bodyOx !== 'hidden' && docOx !== 'clip' && bodyOx !== 'clip') {
+        anomalies.push({
+          kind: 'horizontal_overflow',
+          detail: `Unintended page horizontal overflow: scrollWidth=${docEl.scrollWidth}px > viewport=${vw}px`,
+        });
+      }
+    }
+
+    // Check overlapping sibling/nearby interactive buttons
+    const candidateButtons = nodes.filter(
+      (n) =>
+        n.interactive &&
+        n.inferredRole === 'button' &&
+        n.rect.width >= 16 &&
+        n.rect.height >= 16 &&
+        (n.inViewport || activeModalBpId === undefined)
+    );
+    for (let i = 0; i < candidateButtons.length && i < 60 && anomalies.length < 15; i++) {
+      const a = candidateButtons[i];
+      const areaA = a.rect.width * a.rect.height;
+      for (let j = i + 1; j < candidateButtons.length && j < 60; j++) {
+        const b = candidateButtons[j];
+        if (a.parentBpId === b.bpId || b.parentBpId === a.bpId) continue;
+        // Skip if occluded by an unrelated modal/backdrop rather than colliding directly with each other
+        const directButtonCollision =
+          (!a.occluded && !b.occluded) ||
+          a.occludedByBpId === b.bpId ||
+          b.occludedByBpId === a.bpId;
+        if (!directButtonCollision) continue;
+
+        const ix = Math.max(0, Math.min(a.rect.x + a.rect.width, b.rect.x + b.rect.width) - Math.max(a.rect.x, b.rect.x));
+        const iy = Math.max(0, Math.min(a.rect.y + a.rect.height, b.rect.y + b.rect.height) - Math.max(a.rect.y, b.rect.y));
+        if (ix > 0 && iy > 0) {
+          const interArea = ix * iy;
+          const minArea = Math.min(areaA, b.rect.width * b.rect.height);
+          if (interArea > minArea * 0.45) {
+            anomalies.push({
+              kind: 'button_overlap',
+              detail: `Overlapping buttons (${Math.round((interArea / minArea) * 100)}% collision): "${a.name.slice(0, 25)}" & "${b.name.slice(0, 25)}"`,
+              bpId: a.bpId,
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    return anomalies;
   }
 
   /**

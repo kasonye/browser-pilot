@@ -139,4 +139,53 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
     expect(fs.existsSync(somPath)).toBe(true);
     expect(fs.statSync(somPath).size).toBeGreaterThan(1000);
   });
+
+  it('FX-7 (v0.4): Streams native <input type="file"> via BiDi input.setFiles & runs --once 503 Fault Chaos + Timezone Emulation in Firefox', async () => {
+    const snap = await session.observe({ full: true });
+    const fileInput = snap.nodes.find((n) => n.name === 'Native File Picker')!;
+    const healthyBtn = snap.nodes.find((n) => n.name === 'Ping Healthy API')!;
+    const injectBtn = snap.nodes.find((n) => n.name === 'Inject UI Smells')!;
+    const clearBtn = snap.nodes.find((n) => n.name === 'Clear UI Smells')!;
+    expect(fileInput).toBeDefined();
+
+    // 1. Native Firefox BiDi input.setFiles upload (zero Base64 serialization!)
+    const fxDoc = path.join(tempDir, 'firefox-native-stream.bin');
+    fs.writeFileSync(fxDoc, Buffer.alloc(4096, 0x42));
+    const uploadReceipt = await session.act({
+      op: 'upload',
+      ref: fileInput.ref,
+      files: [fxDoc],
+    });
+    expect(uploadReceipt.ok).toBe(true);
+    const fileCheck = await session.assert({ visibleText: 'NATIVE_FILE:firefox-native-stream.bin:4096' });
+    expect(fileCheck.passed).toBe(true);
+
+    // 2. Firefox BiDi --once 503 live fault injection + automatic retry pass-through
+    await session.addMock({
+      urlPattern: '*/api/healthy',
+      status: 503,
+      body: JSON.stringify({ error: 'fx_chaos_503' }),
+      times: 1,
+    });
+    const chaosClick = await session.act({ op: 'click', ref: healthyBtn.ref });
+    expect(chaosClick.status).toBe('HTTP_ERROR_DETECTED');
+    expect((await session.assert({ visibleText: 'http_err:503:fx_chaos_503' })).passed).toBe(true);
+
+    const retryClick = await session.act({ op: 'click', ref: healthyBtn.ref });
+    expect(retryClick.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'healthy:pong' })).passed).toBe(true);
+
+    // 3. UI Smell Scanner & Timezone + Mobile Emulation in Gecko
+    await session.act({ op: 'click', ref: injectBtn.ref });
+    await session.act({ op: 'wait', value: '80', expectEffect: false });
+    expect((await session.assert({ noUiAnomalies: true })).passed).toBe(false);
+    await session.act({ op: 'click', ref: clearBtn.ref });
+
+    await session.emulate({ device: 'mobile', timezoneId: 'Asia/Tokyo' });
+    const tzEval = await session.act({
+      op: 'eval',
+      value: `({ w: window.innerWidth, tz: Intl.DateTimeFormat().resolvedOptions().timeZone })`,
+    });
+    expect(tzEval.evalResult).toEqual({ w: 390, tz: 'Asia/Tokyo' });
+  });
 });

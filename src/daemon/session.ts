@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ActionActuator } from '../actuation/actuator.js';
 import { GuardedBatchRunner } from '../actuation/batch-runner.js';
+import { NetworkMocker } from '../causal/mocker.js';
 import { TrajectoryReporter } from '../causal/reporter.js';
 import { TelemetryMonitor } from '../causal/telemetry.js';
 import { launchManagedFirefox } from '../bidi/firefox-launcher.js';
@@ -18,6 +19,9 @@ import type {
   AssertOptions,
   AssertResult,
   BatchReceipt,
+  EmulationOptions,
+  MockRuleInfo,
+  MockRuleInput,
   NetworkRecord,
   SessionAttachParams,
   SessionOpenParams,
@@ -45,6 +49,7 @@ export class BrowserSession {
   public readonly mux: CdpMultiplexer;
   public readonly perception: PerceptionEngine;
   public readonly telemetry: TelemetryMonitor;
+  public readonly mocker: NetworkMocker;
   public readonly actuator: ActionActuator;
   public readonly batchRunner: GuardedBatchRunner;
   public readonly reporter: TrajectoryReporter;
@@ -80,6 +85,7 @@ export class BrowserSession {
 
     this.perception = new PerceptionEngine();
     this.telemetry = new TelemetryMonitor(params.softErrorRules);
+    this.mocker = new NetworkMocker();
     this.actuator = new ActionActuator(
       this.mux,
       this.perception,
@@ -296,6 +302,9 @@ export class BrowserSession {
       }
 
       this.telemetry.attachSession(sub, isPage ? this.downloadDir : undefined);
+      if (isPage) {
+        await this.mocker.ensureSessionInterception(sub);
+      }
     } finally {
       // Always unpause target if Chromium placed it in waitingForDebugger state (e.g. window.open popups!)
       await sub.send('Runtime.runIfWaitingForDebugger').catch(() => {});
@@ -493,6 +502,18 @@ export class BrowserSession {
       });
     }
 
+    if (options.noUiAnomalies) {
+      const uiErrs = snap.uiAnomalies ?? [];
+      const ok = uiErrs.length === 0;
+      checks.push({
+        name: 'noUiAnomalies',
+        passed: ok,
+        detail: ok
+          ? '0 UI rendering smells detected (clean template text, images, layout)'
+          : `${uiErrs.length} UI anomaly(ies): ${uiErrs.map((u) => `[${u.kind}] ${u.detail}`).join('; ')}`,
+      });
+    }
+
     const passed = checks.length > 0 && checks.every((c) => c.passed);
     const lines = [
       `[Assert] ${passed ? 'PASS' : 'FAIL'}${options.note ? ` (${options.note})` : ''}`,
@@ -638,6 +659,76 @@ export class BrowserSession {
         })
         .catch(() => {});
     }
+  }
+
+  async addMock(rule: MockRuleInput): Promise<MockRuleInfo> {
+    const page = this.getActivePage();
+    await this.initializeTargetSession(page);
+    return this.mocker.addRule(page, rule);
+  }
+
+  async removeMocks(idOrAll?: string): Promise<string[]> {
+    const page = this.getActivePage();
+    return this.mocker.removeRules(page, idOrAll);
+  }
+
+  listMocks(): MockRuleInfo[] {
+    return this.mocker.listRules();
+  }
+
+  async emulate(opts: EmulationOptions): Promise<EmulationOptions> {
+    const page = this.getActivePage();
+    await this.initializeTargetSession(page);
+
+    const presets: Record<
+      NonNullable<EmulationOptions['device']>,
+      { width: number; height: number; deviceScaleFactor: number; mobile: boolean }
+    > = {
+      mobile: { width: 390, height: 844, deviceScaleFactor: 3, mobile: true },
+      tablet: { width: 820, height: 1180, deviceScaleFactor: 2, mobile: true },
+      desktop: { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
+    };
+
+    const vp = opts.viewport ?? (opts.device ? presets[opts.device] : undefined);
+    if (vp) {
+      await page.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.width,
+        height: vp.height,
+        screenWidth: vp.width,
+        screenHeight: vp.height,
+        deviceScaleFactor: vp.deviceScaleFactor ?? 1,
+        mobile: Boolean(vp.mobile),
+      });
+    }
+
+    if (opts.colorScheme) {
+      await page.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-color-scheme', value: opts.colorScheme }],
+      });
+    }
+
+    if (opts.offline !== undefined) {
+      await page.send('Network.emulateNetworkConditions', {
+        offline: opts.offline,
+        latency: 0,
+        downloadThroughput: -1,
+        uploadThroughput: -1,
+      });
+    }
+
+    if (opts.timezoneId !== undefined) {
+      await page.send('Emulation.setTimezoneOverride', {
+        timezoneId: opts.timezoneId,
+      });
+    }
+
+    if (opts.locale !== undefined) {
+      await page.send('Emulation.setLocaleOverride', {
+        locale: opts.locale,
+      });
+    }
+
+    return opts;
   }
 
   inspectNetwork(options?: { last?: number; reqId?: string; anomaliesOnly?: boolean }): NetworkRecord[] {

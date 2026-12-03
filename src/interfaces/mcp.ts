@@ -11,13 +11,24 @@ const TOOLS_DEFINITION = [
   {
     name: 'bp_session',
     description:
-      'Manage persistent live browser sessions: open managed Chrome/Edge, attach to running Chrome 144+ or Extension, switch/open tabs, or save/load auth state.',
+      'Manage persistent live browser sessions: open managed Chrome/Edge/Firefox, attach to running Chrome 144+ or Extension, emulate device/dark-mode/offline/timezone/locale, switch tabs, or save/load auth state.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['open', 'attach', 'list', 'tabs', 'switch_tab', 'new_tab', 'save_state', 'load_state', 'close'],
+          enum: [
+            'open',
+            'attach',
+            'emulate',
+            'list',
+            'tabs',
+            'switch_tab',
+            'new_tab',
+            'save_state',
+            'load_state',
+            'close',
+          ],
         },
         sessionId: { type: 'string', description: 'Session identifier (default: "default")' },
         url: { type: 'string', description: 'Initial URL for open or new_tab' },
@@ -32,6 +43,11 @@ const TOOLS_DEFINITION = [
         cdpUrl: { type: 'string' },
         tabTarget: { type: 'string', description: 'Tab index or URL substring for switch_tab' },
         stateFile: { type: 'string', description: 'Path to auth state JSON file' },
+        device: { type: 'string', enum: ['desktop', 'tablet', 'mobile'], description: 'Device preset for emulate' },
+        colorScheme: { type: 'string', enum: ['dark', 'light', 'no-preference'], description: 'Color scheme override' },
+        offline: { type: 'boolean', description: 'Toggle offline network disconnection' },
+        timezoneId: { type: 'string', description: 'IANA timezone ID (e.g. "Asia/Tokyo", "America/New_York")' },
+        locale: { type: 'string', description: 'BCP-47 locale override (e.g. "ja-JP", "en-US")' },
       },
       required: ['action'],
     },
@@ -101,7 +117,7 @@ const TOOLS_DEFINITION = [
   {
     name: 'bp_assert',
     description:
-      'Verify UI visibility, element value/state, URL, and zero HTTP/Soft-API/Console errors, recording the checkpoint in the QA trajectory report.',
+      'Verify UI visibility, element value/state, URL, zero HTTP/Soft-API/Console errors, and zero UI rendering smells (undefined/[object Object] text, broken images, horizontal overflow, overlapping buttons).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -114,6 +130,7 @@ const TOOLS_DEFINITION = [
         urlIncludes: { type: 'string' },
         noNetworkErrors: { type: 'boolean' },
         noConsoleErrors: { type: 'boolean' },
+        noUiAnomalies: { type: 'boolean', description: 'Assert zero frontend UI smells / rendering anomalies' },
         note: { type: 'string' },
       },
     },
@@ -121,7 +138,7 @@ const TOOLS_DEFINITION = [
   {
     name: 'bp_telemetry',
     description:
-      'Inspect captured HTTP 4xx/5xx errors, HTTP 200 JSON Soft-API errors, request/response payloads, or clear telemetry.',
+      'Inspect captured HTTP 4xx/5xx & Soft-API errors, inspect payloads, clear telemetry, OR inject/clear live network mocks & fault chaos rules (503, latency, abort, --once retry testing).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -130,6 +147,19 @@ const TOOLS_DEFINITION = [
         last: { type: 'number', description: 'Number of recent requests to list (default 20)' },
         anomaliesOnly: { type: 'boolean', description: 'Only return failed or soft-error API calls' },
         clear: { type: 'boolean' },
+        mock: {
+          type: 'object',
+          description:
+            'Add a live network mock/fault rule: { urlPattern, method?, status?, body?, contentType?, delayMs?, abortError?, times? }',
+        },
+        unmock: {
+          type: 'string',
+          description: 'Remove mock rule by id, urlPattern, or "all"',
+        },
+        listMocks: {
+          type: 'boolean',
+          description: 'List active network mock rules and hit counts',
+        },
       },
     },
   },
@@ -214,6 +244,20 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
           await client.call('session.loadState', { filePath: args.stateFile ?? 'auth-state.json' }, sid);
           return { text: `Loaded auth state from ${args.stateFile ?? 'auth-state.json'}` };
         }
+        case 'emulate': {
+          const applied = await client.call(
+            'session.emulate',
+            {
+              device: args.device,
+              colorScheme: args.colorScheme,
+              offline: args.offline,
+              timezoneId: args.timezoneId,
+              locale: args.locale,
+            },
+            sid
+          );
+          return { text: `Applied environment emulation: ${JSON.stringify(applied)}` };
+        }
         case 'close': {
           const res = await client.call('session.close', {}, sid);
           return { text: `Closed session(s): ${res.closed.join(', ')}` };
@@ -261,6 +305,18 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
     }
 
     case 'bp_telemetry': {
+      if (args.mock && typeof args.mock === 'object') {
+        const added = await client.call('network.mock', args.mock, sid);
+        return { text: JSON.stringify(added, null, 2) };
+      }
+      if (args.unmock !== undefined) {
+        const rem = await client.call('network.unmock', { idOrAll: String(args.unmock) }, sid);
+        return { text: JSON.stringify(rem, null, 2) };
+      }
+      if (args.listMocks) {
+        const rules = await client.call('network.mocks', {}, sid);
+        return { text: JSON.stringify(rules, null, 2) };
+      }
       if (args.clear) {
         await client.call('telemetry.clear', {}, sid);
         return { text: 'Telemetry cleared.' };
@@ -305,7 +361,7 @@ async function handleJsonRpcMessage(msg: any): Promise<void> {
           result: {
             protocolVersion: clientProto,
             capabilities: { tools: {} },
-            serverInfo: { name: 'browser-pilot', version: '0.3.0' },
+            serverInfo: { name: 'browser-pilot', version: '0.4.0' },
           },
         });
         return;

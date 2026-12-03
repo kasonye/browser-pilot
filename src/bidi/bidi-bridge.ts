@@ -87,6 +87,9 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
   private readonly knownContexts = new Map<string, { url: string; title: string }>();
   private preloadSources: string[] = [];
   private dataCollectorId?: string;
+  private activeInterceptId?: string;
+  private offlineInterceptId?: string;
+  private readonly mockedBodies = new Map<string, string>();
   private lastMousePos = { x: 100, y: 100 };
 
   private constructor(ws: WebSocket) {
@@ -305,6 +308,25 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
               },
             },
           });
+
+          // If request is blocked by BiDi network.addIntercept:
+          if (p.isBlocked) {
+            if (this.offlineInterceptId && !this.activeInterceptId) {
+              void this.callBiDi('network.failRequest', { request: req.request }).catch(() => {});
+            } else {
+              this.emitToMux({
+                sessionId: ctxId,
+                method: 'Fetch.requestPaused',
+                params: {
+                  requestId: req.request,
+                  request: {
+                    url: req.url ?? '',
+                    method: req.method ?? 'GET',
+                  },
+                },
+              });
+            }
+          }
           break;
         }
 
@@ -527,8 +549,140 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
           await this.callBiDi('browsingContext.setViewport', {
             context: ctx,
             viewport: { width: Number(p.width), height: Number(p.height) },
+            ...(p.deviceScaleFactor ? { devicePixelRatio: Number(p.deviceScaleFactor) } : {}),
           }).catch(() => {});
         }
+        return {};
+      }
+
+      case 'Emulation.setTimezoneOverride': {
+        await this.callBiDi('emulation.setTimezoneOverride', {
+          ...(ctx ? { contexts: [ctx] } : {}),
+          timezone: p.timezoneId || null,
+        }).catch(() => {});
+        return {};
+      }
+
+      case 'Emulation.setLocaleOverride': {
+        await this.callBiDi('emulation.setLocaleOverride', {
+          ...(ctx ? { contexts: [ctx] } : {}),
+          locale: p.locale || null,
+        }).catch(() => {});
+        return {};
+      }
+
+      case 'Emulation.setEmulatedMedia': {
+        const colorFeat = (p.features ?? []).find((f: any) => f.name === 'prefers-color-scheme');
+        if (colorFeat) {
+          const scheme =
+            colorFeat.value === 'dark' ? 'dark' : colorFeat.value === 'light' ? 'light' : null;
+          await this.callBiDi('emulation.setMediaFeaturesOverride', {
+            ...(ctx ? { contexts: [ctx] } : {}),
+            features: { prefersColorScheme: scheme },
+          }).catch(async () => {
+            await this.callBiDi('emulation.setForcedColorsModeTheme', {
+              ...(ctx ? { contexts: [ctx] } : {}),
+              theme: scheme,
+            }).catch(() => {});
+          });
+        }
+        return {};
+      }
+
+      case 'Network.emulateNetworkConditions': {
+        if (p.offline) {
+          if (!this.offlineInterceptId) {
+            const res = await this.callBiDi('network.addIntercept', {
+              phases: ['beforeRequestSent'],
+            }).catch(() => null);
+            this.offlineInterceptId = res?.intercept;
+          }
+        } else if (this.offlineInterceptId) {
+          const oldId = this.offlineInterceptId;
+          this.offlineInterceptId = undefined;
+          await this.callBiDi('network.removeIntercept', { intercept: oldId }).catch(() => {});
+        }
+        return {};
+      }
+
+      case 'Fetch.enable': {
+        if (!this.activeInterceptId) {
+          const res = await this.callBiDi('network.addIntercept', {
+            phases: ['beforeRequestSent'],
+          });
+          this.activeInterceptId = res?.intercept;
+        }
+        return {};
+      }
+
+      case 'Fetch.disable': {
+        if (this.activeInterceptId) {
+          const oldId = this.activeInterceptId;
+          this.activeInterceptId = undefined;
+          await this.callBiDi('network.removeIntercept', { intercept: oldId }).catch(() => {});
+        }
+        return {};
+      }
+
+      case 'Fetch.continueRequest': {
+        if (this.offlineInterceptId) {
+          await this.callBiDi('network.failRequest', { request: p.requestId }).catch(() => {});
+          return {};
+        }
+        await this.callBiDi('network.continueRequest', { request: p.requestId }).catch(() => {});
+        return {};
+      }
+
+      case 'Fetch.failRequest': {
+        await this.callBiDi('network.failRequest', { request: p.requestId }).catch(() => {});
+        return {};
+      }
+
+      case 'Fetch.fulfillRequest': {
+        const headers = (p.responseHeaders ?? []).map((h: { name: string; value: string }) => ({
+          name: h.name,
+          value: { type: 'string', value: String(h.value) },
+        }));
+        const b64Body = String(p.body ?? '');
+        if (p.requestId) {
+          this.mockedBodies.set(
+            String(p.requestId),
+            Buffer.from(b64Body, 'base64').toString('utf8')
+          );
+        }
+        await this.callBiDi('network.provideResponse', {
+          request: p.requestId,
+          statusCode: Number(p.responseCode ?? 200),
+          headers,
+          body: { type: 'base64', value: b64Body },
+        });
+        return {};
+      }
+
+      case 'DOM.setFileInputFiles': {
+        if (!ctx || !p.bpId || !Array.isArray(p.files)) {
+          throw new Error('Firefox BiDi input.setFiles requires ctx, bpId, and files[]');
+        }
+        // Resolve live DOM node sharedId inside Gecko without Base64 serialization overhead!
+        const nodeEval = await this.callBiDi('script.evaluate', {
+          expression: `(() => {
+            const el = window.__bp.getElementById(${Number(p.bpId)});
+            if (el instanceof HTMLInputElement && el.type === 'file') return el;
+            return el ? el.querySelector('input[type="file"]') : null;
+          })()`,
+          target: { context: ctx },
+          awaitPromise: false,
+          resultOwnership: 'root',
+        });
+        const sharedId = nodeEval?.result?.sharedId;
+        if (!sharedId) {
+          throw new Error('Target is not a native <input type="file">');
+        }
+        await this.callBiDi('input.setFiles', {
+          context: ctx,
+          element: { sharedId },
+          files: p.files,
+        });
         return {};
       }
 
@@ -750,6 +904,11 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
       }
 
       case 'Network.getResponseBody': {
+        if (p.requestId && this.mockedBodies.has(String(p.requestId))) {
+          const cached = this.mockedBodies.get(String(p.requestId))!;
+          this.mockedBodies.delete(String(p.requestId));
+          return { body: cached, base64Encoded: false };
+        }
         if (!this.dataCollectorId || !p.requestId) {
           return { body: '', base64Encoded: false };
         }

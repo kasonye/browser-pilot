@@ -815,17 +815,23 @@ export class ActionActuator {
 
     const targetSession = this.resolveTargetSession(pageSession, binding);
 
-    // Channel 1: Direct CDP DOM.setFileInputFiles when element is native <input type="file">
-    if (binding.node.tag === 'input' && binding.node.inputType === 'file' && binding.backendNodeId > 0) {
-      await targetSession.send('DOM.setFileInputFiles', {
-        files: absPaths,
-        backendNodeId: binding.backendNodeId,
-      });
-      // Ensure React synthetic change bubbles reliably
-      await targetSession.send('Runtime.evaluate', {
-        expression: `(() => { const el = window.__bp.getElementById(${binding.bpId}); if (el) { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } })()`,
-      });
-      return;
+    // Channel 1: Direct Native OS File Streaming (CDP DOM.setFileInputFiles on Chromium OR BiDi input.setFiles on Firefox!)
+    if (binding.node.tag === 'input' && binding.node.inputType === 'file') {
+      const nativeUploaded = await targetSession
+        .send('DOM.setFileInputFiles', {
+          files: absPaths,
+          ...(binding.backendNodeId > 0 ? { backendNodeId: binding.backendNodeId } : { bpId: binding.bpId }),
+        })
+        .then(() => true)
+        .catch(() => false);
+
+      if (nativeUploaded) {
+        // Ensure React synthetic change bubbles reliably
+        await targetSession.send('Runtime.evaluate', {
+          expression: `(() => { const el = window.__bp.getElementById(${binding.bpId}); if (el) { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } })()`,
+        });
+        return;
+      }
     }
 
     // Channel 2: In-page DataTransfer File synthesis (handles both wrapper <button> containing hidden <input type=file> AND custom drag-drop zones!)
