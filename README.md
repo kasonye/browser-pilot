@@ -51,19 +51,20 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
 - Sub-2ms local daemon IPC via Windows Named Pipes (`\\.\pipe\browser-pilot-daemon-v1`) and Unix Domain Sockets.
 - Seamless handling of multi-tab `window.open` popups (auto-releasing shared-renderer `waitingForDebugger` locks) and out-of-process iframes.
 
-### 2. 4-Way Perception Fusion & Incremental Structural Diffs
+### 2. 4-Way Perception Fusion, Table Folding & Incremental Diffs
 - Merges **CDP `DOMSnapshot` (`paintOrders` Z-stacking)** + **`Accessibility.getFullAXTree`** + **In-Page Framework Probe** (detecting React `__reactProps$`, Vue `@click`, `contenteditable`, and pointer heuristics even when ARIA attributes are missing) + optional **Set-of-Mark (`[e12]`)** collision-free visual badges.
-- **5-Point Blink Hit-Test & Occlusion Solver**: Automatically filters out background controls blocked by modal backdrops, and shifts click coordinates to an unoccluded quadrant when a floating badge covers an element's center.
-- **80%–90% Token Reduction**: Subsequent in-page actions emit compact **Incremental Structural Deltas** (`+added`, `~changed`, `-removed`) rather than repeating unchanged layout trees.
+- **5-Point Blink Hit-Test & Cross-Origin Iframe Matrix Alignment**: Automatically filters out background controls blocked by modal backdrops, shifts click coordinates to an unoccluded quadrant when a floating badge covers an element's center, and aligns viewport coordinates across both same-origin and out-of-process (`OOP`) iframes.
+- **Pattern-Aware Table Folding & Incremental Deltas (80%–90% Token Reduction)**: Collapses homogeneous middle rows of large data tables (preserving headers, sample rows, and post-table pagination controls; override via `--no-fold`), and emits compact **Incremental Structural Deltas** on in-page interactions.
 
-### 3. Framework-Safe Physical Actuation & Guarded Micro-Batches
-- **Defeats React `_valueTracker` Traps**: Synchronizes native prototype setters with React internal value trackers and full physical input/keyboard event chains.
-- **Container-Aware Scrolling & Custom Dropzones**: Automatically centers off-screen rows inside nested scrollable containers (e.g., virtualized data grids) and synthesizes `DataTransfer` binary payloads for custom drag-and-drop upload zones.
-- **Guarded Micro-Batching (`bp batch`)**: Execute multi-field form sequences in a single agent turn. A built-in circuit breaker checks three safety invariants before each micro-step (`< 1ms`) and halts immediately if an unexpected modal, validation error, or API failure occurs.
+### 3. Framework-Safe Physical Actuation, Portal Select & Self-Healing Batches
+- **1-Step Custom Portal Combobox Resolution**: Calling `select` on non-native `<div role="combobox">` / AntD / MUI / Radix dropdowns automatically opens the trigger, waits for the floating portal listbox to mount, scrolls/matches the option, and clicks it in one atomic command.
+- **React `_valueTracker` Sync, Editor APIs & Physical Keystroke Fallback**: Synchronizes native prototype setters with React internal value trackers, probes TinyMCE/Quill editor instances directly, and automatically falls back to a physical `Ctrl+A -> Backspace -> KeyDown/KeyUp` keystroke stream for masked/date inputs that reject direct `.value` assignment.
+- **Guarded Micro-Batching with Semantic `ref` Self-Healing**: Execute multi-field form sequences in a single agent turn. Automatically heals detached `ref`s across React subtree unmount/remount cycles via semantic fingerprints, while a sub-millisecond circuit breaker halts immediately on unexpected modals or API errors.
+- **Live Action Laser Cursor & Ripple HUD**: In headed mode, renders a zero-interference animated laser pointer, click ripple, and step status pill so humans watching live can follow every action clearly (automatically hidden during screenshots).
 
 ### 4. Post-Action Causal Verification & Full-Stack Telemetry
 - **Zero Silent No-Ops (`NO_EFFECT`)**: Verifies every interactive action caused at least one causal signal (DOM mutation, value/URL/focus change, dialog, download, or outbound network request). Automatically performs one hydration-gap retry before reporting `NO_EFFECT`.
-- **SSE-Immune Adaptive Quiescence**: Tracks only causal non-streaming `fetch/XHR` requests + two-frame `requestAnimationFrame` DOM stability (`~32ms`), never hanging on persistent `EventSource` (SSE) or `WebSocket` connections.
+- **Spinner & SSE-Immune Adaptive Quiescence**: Tracks causal non-streaming `fetch/XHR` requests + transient loading spinners (`[aria-busy="true"]`, `.spinner-border`, `.ant-spin-spinning`) + two-frame `requestAnimationFrame` DOM stability (`~32ms`), never hanging on persistent `EventSource` (SSE) or `WebSocket` connections.
 - **Full-Stack Error Sniffing**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, and **HTTP 200 JSON Soft-API Errors** (e.g., `{ "code": 5001, "success": false, "message": "..." }`).
 
 ---

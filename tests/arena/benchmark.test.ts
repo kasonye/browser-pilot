@@ -265,4 +265,76 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     // Switch back to main tab cleanly
     await session.switchTab(0);
   });
+
+  it('Scenario 10 (v0.2): Solves non-native floating Portal <div role="combobox"> in 1 single select action', async () => {
+    const snap = await session.observe({ full: true });
+    const combo = snap.nodes.find((n) => n.name === 'Department Combobox')!;
+    expect(combo).toBeDefined();
+
+    const receipt = await session.act({
+      op: 'select',
+      ref: combo.ref,
+      value: 'Cybersecurity',
+    });
+    expect(receipt.ok).toBe(true);
+
+    const check = await session.assert({ visibleText: 'DEPT_SELECTED:Cybersecurity' });
+    expect(check.passed).toBe(true);
+  });
+
+  it('Scenario 11 (v0.2): Auto-falls back to physical keystroke stream on keydown-only Masked Date Input', async () => {
+    const snap = await session.observe({ full: true });
+    const maskInput = snap.nodes.find((n) => n.name === 'Effective Date Mask')!;
+    expect(maskInput).toBeDefined();
+
+    const receipt = await session.act({
+      op: 'fill',
+      ref: maskInput.ref,
+      value: '20261203',
+    });
+    expect(receipt.ok).toBe(true);
+
+    const check = await session.assert({ visibleText: 'MASKED:2026-12-03' });
+    expect(check.passed).toBe(true);
+  });
+
+  it('Scenario 12 (v0.2): Self-heals detached refs across full subtree unmount/remount mid-batch & waits for transient spinner', async () => {
+    const snap = await session.observe({ full: true });
+    const nameInput = snap.nodes.find((n) => n.name === 'Applicant Name')!;
+    const emailInput = snap.nodes.find((n) => n.name === 'Contact Email')!;
+    const submitBtn = snap.nodes.find((n) => n.name === 'Async Spinner Submit')!;
+
+    expect(nameInput).toBeDefined();
+    expect(emailInput).toBeDefined();
+    expect(submitBtn).toBeDefined();
+
+    // Filling Applicant Name triggers innerHTML unmount/remount of Contact Email & Async Spinner Submit!
+    // Clicking Async Spinner Submit shows .spinner-border for 130ms before rendering REMOUNT_OK!
+    const batchRes = await session.batch([
+      { op: 'fill', ref: nameInput.ref, value: 'Alice' },
+      { op: 'fill', ref: emailInput.ref, value: 'alice@example.com' },
+      { op: 'click', ref: submitBtn.ref },
+    ]);
+
+    expect(batchRes.ok).toBe(true);
+    expect(batchRes.completedSteps).toBe(3);
+
+    // Spinner-aware quiescence should have waited until REMOUNT_OK rendered!
+    const check = await session.assert({ visibleText: 'REMOUNT_OK:Alice:alice@example.com' });
+    expect(check.passed).toBe(true);
+  });
+
+  it('Scenario 13 (v0.2): Folds 40-row homogeneous data table while preserving post-table Next Page pagination button', async () => {
+    const snap = await session.observe({ full: true });
+    const renderBtn = snap.nodes.find((n) => n.name === 'Render 40-Row Grid')!;
+    await session.act({ op: 'click', ref: renderBtn.ref });
+
+    const foldedSnap = await session.observe({ full: true });
+    expect(foldedSnap.formatted).toContain('36 homogeneous rows folded');
+    expect(foldedSnap.formatted).toContain('Next Page >');
+
+    // Also verify --find still searches inside folded rows effortlessly!
+    const searchSnap = await session.observe({ find: 'Record Item 25' });
+    expect(searchSnap.formatted).toContain('Record Item 25');
+  });
 });

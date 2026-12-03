@@ -40,6 +40,7 @@ const TOOLS_DEFINITION = [
       properties: {
         sessionId: { type: 'string' },
         full: { type: 'boolean', description: 'Force full tree instead of incremental delta' },
+        noFold: { type: 'boolean', description: 'Disable automatic folding of large repeating table rows' },
         scopeRef: { type: 'string', description: 'Subtree root ref (e.g. "e40")' },
         find: { type: 'string', description: 'Filter elements matching text/label' },
         somPath: { type: 'string', description: 'Optional file path to save Set-of-Mark [eN] annotated WebP screenshot' },
@@ -214,7 +215,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
     case 'bp_observe': {
       const r = await client.call(
         'observe',
-        { full: args.full, scopeRef: args.scopeRef, find: args.find, somPath: args.somPath },
+        { full: args.full, noFold: args.noFold, scopeRef: args.scopeRef, find: args.find, somPath: args.somPath },
         sid
       );
       return { text: r.formatted };
@@ -293,7 +294,7 @@ async function handleJsonRpcMessage(msg: any): Promise<void> {
           result: {
             protocolVersion: clientProto,
             capabilities: { tools: {} },
-            serverInfo: { name: 'browser-pilot', version: '0.1.0' },
+            serverInfo: { name: 'browser-pilot', version: '0.2.0' },
           },
         });
         return;

@@ -62,9 +62,12 @@ export class GuardedBatchRunner {
         }
         baselineModalRef = currentModalRef;
 
-        // Invariant 3: Target ref health pre-check
+        // Invariant 3: Target ref health pre-check (with automatic Semantic Ref Self-Healing on React remount!)
         if (step.ref) {
-          const binding = this.perception.getBinding(step.ref);
+          let binding = this.perception.getBinding(step.ref);
+          if (!binding) {
+            binding = await this.perception.tryHealDetachedRef(this.mux, pageSession, step.ref);
+          }
           if (!binding) {
             circuitBrokenAt = {
               stepIndex: i,

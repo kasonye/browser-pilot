@@ -268,6 +268,7 @@ async function main(): Promise<void> {
         'observe',
         {
           full: boolFlag(flags, 'full', 'f'),
+          noFold: boolFlag(flags, 'no-fold'),
           scopeRef: strFlag(flags, 'scope'),
           find: strFlag(flags, 'find'),
           somPath: strFlag(flags, 'som'),

@@ -64,6 +64,7 @@ export class BrowserSession {
     cleanupFn: () => Promise<void>;
     viewport?: { width: number; height: number };
     applyViewportEmulation?: boolean;
+    enableLiveHud?: boolean;
     softErrorRules?: SessionOpenParams['softErrorRules'];
   }) {
     this.id = params.id;
@@ -78,7 +79,12 @@ export class BrowserSession {
 
     this.perception = new PerceptionEngine();
     this.telemetry = new TelemetryMonitor(params.softErrorRules);
-    this.actuator = new ActionActuator(this.mux, this.perception, this.telemetry);
+    this.actuator = new ActionActuator(
+      this.mux,
+      this.perception,
+      this.telemetry,
+      params.enableLiveHud ?? true
+    );
     this.batchRunner = new GuardedBatchRunner(this.mux, this.perception, this.actuator);
     this.reporter = new TrajectoryReporter();
 
@@ -121,6 +127,7 @@ export class BrowserSession {
       // Only override device metrics in headless mode or when caller explicitly specifies a custom viewport.
       // Never distort native responsive window dimensions or trigger InspectorOverlay in normal headed mode!
       applyViewportEmulation: isHeadless || explicitViewport,
+      enableLiveHud: !isHeadless,
       softErrorRules: params.softErrorRules,
     });
 
@@ -345,9 +352,11 @@ export class BrowserSession {
 
     let shotB64: string | undefined;
     if (recordScreenshot || !receipt.ok) {
+      await page.send('Runtime.evaluate', { expression: 'window.__bp?.setHudVisibility(false)' }).catch(() => {});
       const shot = await page
         .send<{ data: string }>('Page.captureScreenshot', { format: 'webp', quality: 75 })
         .catch(() => null);
+      await page.send('Runtime.evaluate', { expression: 'window.__bp?.setHudVisibility(true)' }).catch(() => {});
       shotB64 = shot?.data;
     }
     this.reporter.recordAction(receipt, shotB64);

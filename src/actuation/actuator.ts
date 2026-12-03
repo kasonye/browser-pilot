@@ -59,7 +59,8 @@ export class ActionActuator {
   constructor(
     private readonly mux: CdpMultiplexer,
     private readonly perception: PerceptionEngine,
-    private readonly telemetry: TelemetryMonitor
+    private readonly telemetry: TelemetryMonitor,
+    private readonly enableLiveHud = false
   ) {}
 
   async execute(pageSession: CdpSession, cmd: ActionCommand): Promise<ActionReceipt> {
@@ -125,7 +126,7 @@ export class ActionActuator {
         case 'press': {
           const keyName = cmd.value ?? 'Enter';
           if (cmd.ref) {
-            const binding = this.requireBinding(cmd.ref);
+            const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
             const targetSession = this.resolveTargetSession(pageSession, binding);
             await targetSession.send('Runtime.evaluate', {
               expression: `window.__bp.getElementById(${binding.bpId})?.focus()`,
@@ -137,7 +138,8 @@ export class ActionActuator {
         case 'type': {
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', 'type requires text in value');
           if (cmd.ref) {
-            await this.clickTarget(pageSession, this.requireBinding(cmd.ref), 'left', 1);
+            const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
+            await this.clickTarget(pageSession, binding, 'left', 1, `type "${cmd.value.slice(0, 24)}"`);
           }
           await pageSession.send('Input.insertText', { text: cmd.value });
           if (cmd.submit) {
@@ -149,27 +151,49 @@ export class ActionActuator {
         case 'select': {
           if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', `${cmd.op} requires value`);
-          const binding = this.requireBinding(cmd.ref);
+          const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
           this.ensureNotDisabled(binding);
           const targetSession = this.resolveTargetSession(pageSession, binding);
 
-          const scrollCheck = await this.scrollAndVerifyTarget(targetSession, binding);
+          const scrollCheck = await this.scrollAndVerifyTarget(pageSession, targetSession, binding);
           if (scrollCheck.scrolled) scrolledDuringAct = true;
 
+          if (this.enableLiveHud && scrollCheck.rect) {
+            const cx = scrollCheck.rect.x + scrollCheck.rect.width / 2;
+            const cy = scrollCheck.rect.y + scrollCheck.rect.height / 2;
+            void this.emitHud(pageSession, cx, cy, `${cmd.op} ${cmd.ref} "${cmd.value.slice(0, 24)}"`, scrollCheck.rect);
+          }
+
           const syncRes = await targetSession.send<{
-            result?: { value?: { ok: boolean; previousValue?: string; currentValue?: string; reason?: string } };
+            result?: {
+              value?: {
+                ok: boolean;
+                previousValue?: string;
+                currentValue?: string;
+                needsPortalSelect?: boolean;
+                needsKeystrokeFallback?: boolean;
+                reason?: string;
+              };
+            };
           }>('Runtime.evaluate', {
             expression: `window.__bp.syncValue(${binding.bpId}, ${JSON.stringify(cmd.value)})`,
             returnByValue: true,
           });
 
           const syncInfo = syncRes.result?.value;
-          if (!syncInfo?.ok) {
+
+          if (syncInfo?.needsPortalSelect || (cmd.op === 'select' && !syncInfo?.ok && binding.node.tag !== 'select')) {
+            await this.executePortalComboboxSelect(pageSession, targetSession, binding, cmd.value);
+            valueMutatedDirectly = true;
+          } else if (syncInfo?.needsKeystrokeFallback) {
+            await this.executePhysicalKeystrokeFill(pageSession, targetSession, binding, cmd.value);
+            valueMutatedDirectly = true;
+          } else if (!syncInfo?.ok) {
             throw new BpError('INVALID_PARAMS', syncInfo?.reason ?? `Failed to ${cmd.op} ${cmd.ref}`);
-          }
-          if (syncInfo.previousValue !== syncInfo.currentValue) {
+          } else if (syncInfo.previousValue !== syncInfo.currentValue) {
             valueMutatedDirectly = true;
           }
+
           if (cmd.submit) {
             await this.dispatchKeyPress(pageSession, 'Enter');
           }
@@ -178,11 +202,11 @@ export class ActionActuator {
         case 'check':
         case 'uncheck': {
           if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
-          const binding = this.requireBinding(cmd.ref);
+          const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
           this.ensureNotDisabled(binding);
           const wantChecked = cmd.op === 'check';
           if (binding.node.states.checked !== wantChecked) {
-            const sc = await this.clickTarget(pageSession, binding, 'left', 1);
+            const sc = await this.clickTarget(pageSession, binding, 'left', 1, `${cmd.op} ${cmd.ref}`);
             if (sc) scrolledDuringAct = true;
           } else {
             valueMutatedDirectly = true; // idempotent already in desired state
@@ -194,12 +218,15 @@ export class ActionActuator {
         case 'rightclick':
         case 'hover': {
           if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
-          const binding = this.requireBinding(cmd.ref);
+          const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
           if (cmd.op !== 'hover') this.ensureNotDisabled(binding);
 
           if (cmd.op === 'hover') {
             const pt = await this.prepareClickCoordinates(pageSession, binding);
             if (pt.scrolled) scrolledDuringAct = true;
+            if (this.enableLiveHud) {
+              void this.emitHud(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect);
+            }
             await pageSession.send('Input.dispatchMouseEvent', {
               type: 'mouseMoved',
               x: pt.x,
@@ -208,7 +235,13 @@ export class ActionActuator {
           } else {
             const button = cmd.op === 'rightclick' ? 'right' : 'left';
             const clickCount = cmd.op === 'dblclick' ? 2 : 1;
-            const sc = await this.clickTarget(pageSession, binding, button, clickCount);
+            const sc = await this.clickTarget(
+              pageSession,
+              binding,
+              button,
+              clickCount,
+              `${cmd.op} ${cmd.ref}${binding.node.name ? ` "${binding.node.name.slice(0, 24)}"` : ''}`
+            );
             if (sc) scrolledDuringAct = true;
           }
           break;
@@ -219,7 +252,11 @@ export class ActionActuator {
           if (rawFiles.length === 0) {
             throw new BpError('INVALID_PARAMS', 'upload requires at least one file path in files[] or value');
           }
-          await this.performFileUpload(pageSession, this.requireBinding(cmd.ref), rawFiles);
+          await this.performFileUpload(
+            pageSession,
+            await this.resolveOrHealBinding(pageSession, cmd.ref),
+            rawFiles
+          );
           valueMutatedDirectly = true;
           break;
         }
@@ -229,7 +266,7 @@ export class ActionActuator {
           let x = 600;
           let y = 450;
           if (cmd.ref) {
-            const binding = this.requireBinding(cmd.ref);
+            const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
             x = Math.max(10, binding.node.box.x + binding.node.box.width / 2);
             y = Math.max(10, binding.node.box.y + binding.node.box.height / 2);
           }
@@ -252,8 +289,14 @@ export class ActionActuator {
           if (!cmd.ref || !cmd.targetRef) {
             throw new BpError('INVALID_PARAMS', 'drag requires both ref (source) and targetRef (destination)');
           }
-          const srcPt = await this.prepareClickCoordinates(pageSession, this.requireBinding(cmd.ref));
-          const dstPt = await this.prepareClickCoordinates(pageSession, this.requireBinding(cmd.targetRef));
+          const srcPt = await this.prepareClickCoordinates(
+            pageSession,
+            await this.resolveOrHealBinding(pageSession, cmd.ref)
+          );
+          const dstPt = await this.prepareClickCoordinates(
+            pageSession,
+            await this.resolveOrHealBinding(pageSession, cmd.targetRef)
+          );
           await pageSession.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: srcPt.x, y: srcPt.y });
           await pageSession.send('Input.dispatchMouseEvent', {
             type: 'mousePressed',
@@ -390,14 +433,153 @@ export class ActionActuator {
     };
   }
 
-  private requireBinding(ref: string): InternalNodeBinding {
-    const b = this.perception.getBinding(ref);
-    if (!b) {
-      throw new BpError('REF_NOT_FOUND', `Element ref "${ref}" not found in current page snapshot.`, {
-        suggestion: 'Run observe (bp obs) first to obtain fresh element refs.',
+  private async resolveOrHealBinding(
+    pageSession: CdpSession,
+    ref: string
+  ): Promise<InternalNodeBinding> {
+    const existing = this.perception.getBinding(ref);
+    if (existing) return existing;
+
+    const healed = await this.perception.tryHealDetachedRef(this.mux, pageSession, ref);
+    if (healed) return healed;
+
+    throw new BpError('REF_NOT_FOUND', `Element ref "${ref}" not found in current page snapshot.`, {
+      suggestion: 'Run observe (bp obs) first to obtain fresh element refs.',
+    });
+  }
+
+  private async emitHud(
+    pageSession: CdpSession,
+    x: number,
+    y: number,
+    label: string,
+    rect?: { x: number; y: number; width: number; height: number }
+  ): Promise<void> {
+    await pageSession
+      .send('Runtime.evaluate', {
+        expression: `window.__bp?.showActionHud(${Number(x) || 0}, ${Number(y) || 0}, ${JSON.stringify(
+          label
+        )}, ${rect ? JSON.stringify(rect) : 'undefined'})`,
+      })
+      .catch(() => {});
+  }
+
+  private async executePortalComboboxSelect(
+    pageSession: CdpSession,
+    targetSession: CdpSession,
+    binding: InternalNodeBinding,
+    optionText: string
+  ): Promise<void> {
+    // 1. Open custom combobox dropdown if not already expanded
+    if (binding.node.states.expanded !== true) {
+      await this.clickTarget(pageSession, binding, 'left', 1, `open combobox ${binding.ref}`);
+    }
+
+    // 2. Poll up to 400ms for portal options to mount in DOM
+    let foundOption: { found: boolean; x?: number; y?: number; matchedText?: string; reason?: string } = {
+      found: false,
+    };
+    const deadline = Date.now() + 400;
+    while (Date.now() < deadline) {
+      const res = await targetSession.send<{ result?: { value?: typeof foundOption } }>(
+        'Runtime.evaluate',
+        {
+          expression: `window.__bp.findPortalOption(${JSON.stringify(optionText)}, ${binding.bpId})`,
+          returnByValue: true,
+        }
+      );
+      if (res.result?.value?.found) {
+        foundOption = res.result.value;
+        break;
+      }
+      foundOption = res.result?.value ?? { found: false };
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    if (!foundOption.found || foundOption.x === undefined || foundOption.y === undefined) {
+      throw new BpError(
+        'INVALID_PARAMS',
+        foundOption.reason ?? `Could not find option "${optionText}" in custom combobox ${binding.ref}`
+      );
+    }
+
+    // 3. Click matched portal option physically
+    if (this.enableLiveHud) {
+      void this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`);
+    }
+    await pageSession.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: foundOption.x,
+      y: foundOption.y,
+    });
+    await pageSession.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: foundOption.x,
+      y: foundOption.y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await pageSession.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: foundOption.x,
+      y: foundOption.y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+  }
+
+  private async executePhysicalKeystrokeFill(
+    pageSession: CdpSession,
+    targetSession: CdpSession,
+    binding: InternalNodeBinding,
+    text: string
+  ): Promise<void> {
+    // Focus with a real physical click so masked inputs / custom datepickers initialize cursor state
+    await this.clickTarget(pageSession, binding, 'left', 1, `focus ${binding.ref}`);
+
+    // Select All (Ctrl+A on Win/Linux, Meta+A on macOS) + Backspace
+    const modBit = process.platform === 'darwin' ? 4 : 2;
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      modifiers: modBit,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+    });
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      modifiers: modBit,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+    });
+    await this.dispatchKeyPress(pageSession, 'Backspace');
+
+    // Type character-by-character with full keyDown + char + keyUp events for keydown-driven masks
+    for (const ch of text) {
+      const upperCode = ch.toUpperCase().charCodeAt(0);
+      await pageSession.send('Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key: ch,
+        text: ch,
+        unmodifiedText: ch,
+        windowsVirtualKeyCode: upperCode,
+      });
+      await pageSession.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: ch,
+        windowsVirtualKeyCode: upperCode,
       });
     }
-    return b;
+
+    // Trigger blur/change commit on target
+    await targetSession
+      .send('Runtime.evaluate', {
+        expression: `(() => { const el = window.__bp.getElementById(${binding.bpId}); if (el) { el.dispatchEvent(new Event('change', { bubbles: true })); } })()`,
+      })
+      .catch(() => {});
   }
 
   private ensureNotDisabled(binding: InternalNodeBinding): void {
@@ -417,6 +599,7 @@ export class ActionActuator {
   }
 
   private async scrollAndVerifyTarget(
+    pageSession: CdpSession,
     targetSession: CdpSession,
     binding: InternalNodeBinding
   ): Promise<{
@@ -425,7 +608,7 @@ export class ActionActuator {
     rect?: { x: number; y: number; width: number; height: number };
   }> {
     await this.perception.ensureInPageRuntime(targetSession);
-    const res = await targetSession.send<{
+    let res = await targetSession.send<{
       result?: {
         value?: {
           ok: boolean;
@@ -441,7 +624,23 @@ export class ActionActuator {
       returnByValue: true,
     });
 
-    const info = res.result?.value;
+    let info = res.result?.value;
+    // Semantic Ref Self-Healing: if React unmounted & remounted the element right before actuation, heal once!
+    if (!info?.ok) {
+      const healed = await this.perception.tryHealDetachedRef(this.mux, pageSession, binding.ref);
+      if (healed) {
+        binding.bpId = healed.bpId;
+        binding.backendNodeId = healed.backendNodeId;
+        binding.node = healed.node;
+        const healedSession = this.resolveTargetSession(pageSession, healed);
+        res = await healedSession.send('Runtime.evaluate', {
+          expression: `window.__bp.scrollElementIntoSafeView(${healed.bpId})`,
+          returnByValue: true,
+        });
+        info = res.result?.value;
+      }
+    }
+
     if (!info?.ok) {
       throw new BpError(
         'ELEMENT_DETACHED',
@@ -459,19 +658,44 @@ export class ActionActuator {
         }
       );
     }
+
+    // Apply OOP cross-origin iframe viewport offset when target lives in an out-of-process child frame
+    let safePoint = info.safePoint;
+    let rect = info.rect;
+    if (targetSession !== pageSession && binding.node.box && info.rect) {
+      const dx = binding.node.box.x - info.rect.x;
+      const dy = binding.node.box.y - info.rect.y;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+        rect = {
+          x: info.rect.x + dx,
+          y: info.rect.y + dy,
+          width: info.rect.width,
+          height: info.rect.height,
+        };
+        if (safePoint) {
+          safePoint = { x: safePoint.x + dx, y: safePoint.y + dy };
+        }
+      }
+    }
+
     return {
       scrolled: info.scrolled,
-      safePoint: info.safePoint,
-      rect: info.rect,
+      safePoint,
+      rect,
     };
   }
 
   private async prepareClickCoordinates(
     pageSession: CdpSession,
     binding: InternalNodeBinding
-  ): Promise<{ x: number; y: number; scrolled: boolean }> {
+  ): Promise<{
+    x: number;
+    y: number;
+    scrolled: boolean;
+    rect?: { x: number; y: number; width: number; height: number };
+  }> {
     const targetSession = this.resolveTargetSession(pageSession, binding);
-    const check = await this.scrollAndVerifyTarget(targetSession, binding);
+    const check = await this.scrollAndVerifyTarget(pageSession, targetSession, binding);
     const pt = check.safePoint ?? {
       x: (check.rect?.x ?? binding.node.box.x) + (check.rect?.width ?? binding.node.box.width) / 2,
       y: (check.rect?.y ?? binding.node.box.y) + (check.rect?.height ?? binding.node.box.height) / 2,
@@ -488,16 +712,20 @@ export class ActionActuator {
         .catch(() => null);
     }
 
-    return { x: pt.x, y: pt.y, scrolled: check.scrolled };
+    return { x: pt.x, y: pt.y, scrolled: check.scrolled, rect: check.rect };
   }
 
   private async clickTarget(
     pageSession: CdpSession,
     binding: InternalNodeBinding,
     button: 'left' | 'right',
-    clickCount: number
+    clickCount: number,
+    hudLabel?: string
   ): Promise<boolean> {
     const pt = await this.prepareClickCoordinates(pageSession, binding);
+    if (this.enableLiveHud && hudLabel) {
+      void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect);
+    }
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: pt.x,

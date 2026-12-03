@@ -86,6 +86,7 @@ export interface SnapshotOptions {
   somPath?: string;
   includeNonInteractiveText?: boolean;
   maxNodes?: number;
+  noFold?: boolean;
 }
 
 export interface SnapshotResult {

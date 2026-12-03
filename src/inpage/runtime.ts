@@ -65,6 +65,7 @@ declare global {
 }
 
 const SOM_ROOT_ID = '__bp_som_overlay_root__';
+const HUD_ROOT_ID = '__bp_live_hud_root__';
 
 const NATIVE_INTERACTIVE_TAGS = new Set([
   'BUTTON',
@@ -135,7 +136,11 @@ class BrowserPilotInPageRuntime {
             continue;
           }
           const targetEl = rec.target as Element;
-          if (targetEl?.id === SOM_ROOT_ID || targetEl?.closest?.(`#${SOM_ROOT_ID}`)) {
+          if (
+            targetEl?.id === SOM_ROOT_ID ||
+            targetEl?.id === HUD_ROOT_ID ||
+            targetEl?.closest?.(`#${SOM_ROOT_ID}, #${HUD_ROOT_ID}`)
+          ) {
             continue;
           }
           this.mutationSeq++;
@@ -469,7 +474,7 @@ class BrowserPilotInPageRuntime {
       if (!startEl) return;
 
       const walk = (el: Element, depth: number, currentParentBpId?: number) => {
-        if (el.id === SOM_ROOT_ID) return;
+        if (el.id === SOM_ROOT_ID || el.id === HUD_ROOT_ID) return;
         totalDomNodes++;
 
         const style = ownerDoc.defaultView?.getComputedStyle(el);
@@ -838,11 +843,35 @@ class BrowserPilotInPageRuntime {
   }
 
   /**
-   * Framework-safe value synchronization defeating React _valueTracker & Vue v-model traps.
+   * Framework-safe value synchronization defeating React _valueTracker, Vue v-model,
+   * and Rich-Text Editor (TinyMCE / Quill) instance state traps.
    */
-  public syncValue(bpId: number, value: string): { ok: boolean; previousValue?: string; currentValue?: string; reason?: string } {
+  public syncValue(bpId: number, value: string): {
+    ok: boolean;
+    previousValue?: string;
+    currentValue?: string;
+    needsPortalSelect?: boolean;
+    needsKeystrokeFallback?: boolean;
+    reason?: string;
+  } {
     let el = this.getElementById(bpId);
     if (!el) return { ok: false, reason: 'Element detached' };
+
+    // Detect non-native Portal Combobox / Custom Select triggers (AntD, MUI, Radix, HeadlessUI, Bootstrap)
+    const roleAttr = el.getAttribute('role')?.toLowerCase();
+    const hasPopup = el.getAttribute('aria-haspopup')?.toLowerCase();
+    if (
+      !(el instanceof HTMLSelectElement) &&
+      !(el instanceof HTMLInputElement && el.type !== 'button' && !roleAttr) &&
+      (roleAttr === 'combobox' ||
+        hasPopup === 'listbox' ||
+        hasPopup === 'menu' ||
+        el.classList.contains('ant-select') ||
+        el.classList.contains('ant-select-selector') ||
+        el.classList.contains('dropdown-toggle'))
+    ) {
+      return { ok: false, needsPortalSelect: true, reason: 'Custom portal combobox' };
+    }
 
     // Auto-forward <label for="..."> or wrapper container to its underlying form control
     if (el instanceof HTMLLabelElement && el.control) {
@@ -858,6 +887,31 @@ class BrowserPilotInPageRuntime {
     }
 
     (el as HTMLElement).focus();
+
+    // Rich-text editor instance direct API probe (TinyMCE / Quill)
+    const winAny = window as any;
+    const parentWinAny = window.parent as any;
+    if (el.id && winAny.tinymce?.get?.(el.id)) {
+      const ed = winAny.tinymce.get(el.id);
+      const prev = ed.getContent({ format: 'text' });
+      ed.setContent(value);
+      ed.fire('change');
+      return { ok: true, previousValue: prev, currentValue: value };
+    }
+    if (ownerIsIframeBody(el) && parentWinAny && parentWinAny !== window && parentWinAny.tinymce?.activeEditor) {
+      const ed = parentWinAny.tinymce.activeEditor;
+      const prev = ed.getContent({ format: 'text' });
+      ed.setContent(value);
+      ed.fire('change');
+      return { ok: true, previousValue: prev, currentValue: value };
+    }
+    const quillContainer = (el as any).__quill ? el : el.closest?.('.ql-container');
+    if (quillContainer && (quillContainer as any).__quill) {
+      const q = (quillContainer as any).__quill;
+      const prev = q.getText();
+      q.setText(value);
+      return { ok: true, previousValue: prev, currentValue: value };
+    }
 
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
       const previousValue = el.value;
@@ -879,6 +933,17 @@ class BrowserPilotInPageRuntime {
       el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
       el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: value, inputType: 'insertText' }));
       el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+
+      // Check if masked input / custom datepicker rejected or wiped our direct value assignment
+      if (value.length > 0 && el.value !== value) {
+        return {
+          ok: false,
+          previousValue,
+          currentValue: el.value,
+          needsKeystrokeFallback: true,
+          reason: `Direct value assignment yielded "${el.value}" instead of "${value}"`,
+        };
+      }
 
       return { ok: true, previousValue, currentValue: el.value };
     }
@@ -988,16 +1053,118 @@ class BrowserPilotInPageRuntime {
   }
 
   /**
-   * Waits for N consecutive requestAnimationFrame ticks + DOM mutation quiet window inside Blink.
+   * Locates a matching option inside an open floating Portal / Listbox / Menu
+   * (AntD Select, MUI Autocomplete, Radix, HeadlessUI, Bootstrap Dropdown, etc.).
+   */
+  public findPortalOption(
+    optionText: string,
+    triggerBpId?: number
+  ): { found: boolean; x?: number; y?: number; matchedText?: string; reason?: string } {
+    const triggerEl = triggerBpId ? this.getElementById(triggerBpId) : null;
+    const selector = [
+      '[role="option"]',
+      '[role="menuitem"]',
+      '[role="menuitemradio"]',
+      '[role="treeitem"]',
+      '.ant-select-item-option',
+      '.el-select-dropdown__item',
+      '.MuiAutocomplete-option',
+      '.MuiMenuItem-root',
+      '.dropdown-menu.show .dropdown-item',
+      '[role="listbox"] li',
+      '[data-radix-popper-content-wrapper] [data-value]',
+    ].join(', ');
+
+    const rawCandidates = Array.from(document.querySelectorAll(selector)).filter((el) => {
+      if (el === triggerEl) return false;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 2 && r.height > 2;
+    });
+
+    if (rawCandidates.length === 0) {
+      return { found: false, reason: 'No visible dropdown portal options mounted in DOM' };
+    }
+
+    const targetTrim = optionText.trim();
+    const targetLower = targetTrim.toLowerCase();
+
+    const getLabel = (el: Element) =>
+      (
+        el.getAttribute('aria-label') ||
+        el.getAttribute('title') ||
+        el.getAttribute('data-value') ||
+        (el as HTMLElement).innerText ||
+        el.textContent ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    let chosen =
+      rawCandidates.find((el) => getLabel(el) === targetTrim) ??
+      rawCandidates.find((el) => getLabel(el).toLowerCase() === targetLower) ??
+      rawCandidates.find((el) => getLabel(el).toLowerCase().includes(targetLower));
+
+    if (!chosen) {
+      const sample = rawCandidates
+        .slice(0, 10)
+        .map((el) => `"${getLabel(el)}"`)
+        .join(', ');
+      return {
+        found: false,
+        reason: `Option "${optionText}" not found in open dropdown. Visible options: ${sample}`,
+      };
+    }
+
+    const chosenBpId = this.getOrAssignId(chosen);
+    const viewInfo = this.scrollElementIntoSafeView(chosenBpId);
+    const pt = viewInfo.safePoint ?? {
+      x: (viewInfo.rect?.x ?? 0) + (viewInfo.rect?.width ?? 10) / 2,
+      y: (viewInfo.rect?.y ?? 0) + (viewInfo.rect?.height ?? 10) / 2,
+    };
+
+    return {
+      found: true,
+      x: pt.x,
+      y: pt.y,
+      matchedText: getLabel(chosen),
+    };
+  }
+
+  private hasActiveTransientSpinner(): boolean {
+    const spinners = document.querySelectorAll(
+      '[aria-busy="true"], .ant-spin-spinning, .spinner-border, .el-loading-mask, .loading-spinner, [data-loading="true"]'
+    );
+    for (let i = 0; i < spinners.length; i++) {
+      const el = spinners[i];
+      if (el === document.body || el === document.documentElement) {
+        if (el.getAttribute('aria-busy') === 'true') return true;
+        continue;
+      }
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width >= 6 && r.height >= 6) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Waits for N consecutive requestAnimationFrame ticks + DOM mutation quiet window + transient spinner exit.
    */
   public async waitDomQuiet(quietWindowMs = 34, maxWaitMs = 600): Promise<{ waitedMs: number; mutationSeq: number }> {
     const start = performance.now();
+    const spinnerCapMs = Math.max(maxWaitMs, 950);
     return new Promise((resolve) => {
       const check = () => {
         const now = performance.now();
         const elapsed = now - start;
         const sinceLastMut = now - this.lastMutationTs;
-        if (sinceLastMut >= quietWindowMs || elapsed >= maxWaitMs) {
+        const spinnerActive = elapsed < spinnerCapMs && this.hasActiveTransientSpinner();
+
+        if ((!spinnerActive && sinceLastMut >= quietWindowMs) || elapsed >= spinnerCapMs) {
           // Ensure at least one layout paint frame settles
           requestAnimationFrame(() => {
             resolve({
@@ -1007,10 +1174,91 @@ class BrowserPilotInPageRuntime {
           });
           return;
         }
-        setTimeout(check, 12);
+        setTimeout(check, 14);
       };
       requestAnimationFrame(check);
     });
+  }
+
+  private hudFadeTimer?: number;
+
+  /**
+   * Renders non-intrusive Live Action Laser Cursor, Click Ripple & Bottom-Right Step HUD in headed mode.
+   */
+  public showActionHud(
+    x: number,
+    y: number,
+    stepLabel: string,
+    targetBox?: { x: number; y: number; width: number; height: number }
+  ): void {
+    let root = document.getElementById(HUD_ROOT_ID);
+    if (!root) {
+      root = document.createElement('div');
+      root.id = HUD_ROOT_ID;
+      root.style.cssText =
+        'position:fixed;inset:0;pointer-events:none;z-index:2147483646;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;';
+      const styleTag = document.createElement('style');
+      styleTag.textContent = `
+        @keyframes __bp_ripple_anim {
+          0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.95; }
+          100% { transform: translate(-50%, -50%) scale(2.5); opacity: 0; }
+        }
+      `;
+      root.appendChild(styleTag);
+
+      const cursor = document.createElement('div');
+      cursor.id = '__bp_hud_cursor__';
+      cursor.style.cssText =
+        'position:fixed;left:0;top:0;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:#ef4444;border:2px solid #fff;box-shadow:0 0 8px rgba(239,68,68,0.85);transition:transform 110ms cubic-bezier(0.22,1,0.36,1);z-index:3;';
+      root.appendChild(cursor);
+
+      const pill = document.createElement('div');
+      pill.id = '__bp_hud_pill__';
+      pill.style.cssText =
+        'position:fixed;right:14px;bottom:14px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,0.86);color:#f8fafc;font-size:12px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.28);backdrop-filter:blur(4px);transition:opacity 200ms ease;z-index:4;';
+      root.appendChild(pill);
+
+      (document.body ?? document.documentElement)?.appendChild(root);
+    }
+
+    root.style.display = 'block';
+    root.style.opacity = '1';
+
+    const cursor = document.getElementById('__bp_hud_cursor__');
+    if (cursor && x > 0 && y > 0) {
+      cursor.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+
+      const ripple = document.createElement('div');
+      ripple.style.cssText = `position:fixed;left:${Math.round(x)}px;top:${Math.round(y)}px;width:24px;height:24px;border-radius:50%;border:2px solid #ef4444;animation:__bp_ripple_anim 420ms ease-out forwards;`;
+      root.appendChild(ripple);
+      setTimeout(() => ripple.remove(), 440);
+    }
+
+    if (targetBox && targetBox.width > 0 && targetBox.height > 0) {
+      const hl = document.createElement('div');
+      hl.style.cssText = `position:fixed;left:${targetBox.x}px;top:${targetBox.y}px;width:${targetBox.width}px;height:${targetBox.height}px;border:2px solid rgba(16,185,129,0.9);border-radius:4px;background:rgba(16,185,129,0.08);transition:opacity 300ms ease;`;
+      root.appendChild(hl);
+      setTimeout(() => {
+        hl.style.opacity = '0';
+        setTimeout(() => hl.remove(), 300);
+      }, 240);
+    }
+
+    const pill = document.getElementById('__bp_hud_pill__');
+    if (pill) {
+      pill.textContent = `Browser-Pilot · ${stepLabel}`;
+    }
+
+    if (this.hudFadeTimer) clearTimeout(this.hudFadeTimer);
+    this.hudFadeTimer = window.setTimeout(() => {
+      const r = document.getElementById(HUD_ROOT_ID);
+      if (r) r.style.opacity = '0.25';
+    }, 1800);
+  }
+
+  public setHudVisibility(visible: boolean): void {
+    const r = document.getElementById(HUD_ROOT_ID);
+    if (r) r.style.display = visible ? 'block' : 'none';
   }
 
   /**
@@ -1061,6 +1309,10 @@ class BrowserPilotInPageRuntime {
   public clearSomOverlay(): void {
     document.getElementById(SOM_ROOT_ID)?.remove();
   }
+}
+
+function ownerIsIframeBody(el: Element): boolean {
+  return el.tagName === 'BODY' && window.parent !== window;
 }
 
 if (typeof window !== 'undefined' && !window.__bp) {

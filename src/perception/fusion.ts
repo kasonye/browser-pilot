@@ -12,6 +12,14 @@ interface CdpDomSnapshotNode {
   frameId: string;
 }
 
+export interface NodeFingerprint {
+  role: string;
+  name: string;
+  tag: string;
+  placeholder?: string;
+  ordinal: number;
+}
+
 export interface InternalNodeBinding {
   ref: string;
   bpId: number;
@@ -19,6 +27,7 @@ export interface InternalNodeBinding {
   frameId: string;
   backendNodeId: number;
   node: SemanticNode;
+  fingerprint: NodeFingerprint;
 }
 
 /**
@@ -31,6 +40,8 @@ export class PerceptionEngine {
   /** Stable ref mapping across re-scans keyed by `${sessionKey}:${bpId}` */
   private readonly bpKeyToRef = new Map<string, string>();
   private readonly refToBinding = new Map<string, InternalNodeBinding>();
+  /** Persistent fingerprint history enabling Semantic Ref Self-Healing across React unmount/remount */
+  private readonly refFingerprints = new Map<string, NodeFingerprint>();
   private lastUrl = '';
   private lastNodes: SemanticNode[] = [];
 
@@ -190,6 +201,8 @@ export class PerceptionEngine {
       assignRef(sessionKey, raw.bpId);
     }
 
+    const roleNameCounts = new Map<string, number>();
+
     for (const raw of probeData.nodes) {
       const ref = bpIdToRefLocal.get(raw.bpId)!;
       const cdpMeta = bpIdToCdp.get(raw.bpId);
@@ -254,21 +267,36 @@ export class PerceptionEngine {
         signature,
       };
 
+      const rnKey = `${finalRole}::${finalName}::${raw.tag}`;
+      const ordinal = roleNameCounts.get(rnKey) ?? 0;
+      roleNameCounts.set(rnKey, ordinal + 1);
+
+      const fingerprint: NodeFingerprint = {
+        role: finalRole,
+        name: finalName,
+        tag: raw.tag,
+        placeholder: raw.placeholder,
+        ordinal,
+      };
+
       semanticNodes.push(semanticNode);
-      this.refToBinding.set(ref, {
+      const binding: InternalNodeBinding = {
         ref,
         bpId: raw.bpId,
         cdpSessionId: pageSession.sessionId,
         frameId: semanticNode.frameId,
         backendNodeId,
         node: semanticNode,
-      });
+        fingerprint,
+      };
+      this.refToBinding.set(ref, binding);
+      this.refFingerprints.set(ref, fingerprint);
     }
 
     // Also scan any Out-Of-Process cross-origin iframes attached via Target.setAutoAttach
     const oopFrameSessions = mux.getChildFrameSessions();
     for (const childSession of oopFrameSessions) {
-      await this.scanOopChildFrame(childSession, semanticNodes);
+      await this.scanOopChildFrame(pageSession, childSession, semanticNodes);
     }
 
     // Optional Step 4: Set-of-Mark (SoM) Visual Annotated Screenshot
@@ -314,21 +342,125 @@ export class PerceptionEngine {
     };
   }
 
-  private async scanOopChildFrame(childSession: CdpSession, outNodes: SemanticNode[]): Promise<void> {
+  /**
+   * Semantic Ref Self-Healing:
+   * When React/Vue unmounts and remounts a component subtree (invalidating old DOM node identity),
+   * re-scans and re-binds the requested ref to the matching newly-mounted element if unambiguous.
+   */
+  async tryHealDetachedRef(
+    mux: CdpMultiplexer,
+    pageSession: CdpSession,
+    staleRef: string
+  ): Promise<InternalNodeBinding | undefined> {
+    const fp = this.refFingerprints.get(staleRef);
+    if (!fp) return undefined;
+
+    await this.captureSnapshot(mux, pageSession, { full: true });
+    // If captureSnapshot already recovered exact ref, return it
+    const direct = this.refToBinding.get(staleRef);
+    if (direct && !direct.node.occluded) return direct;
+
+    const candidates = Array.from(this.refToBinding.values()).filter(
+      (b) =>
+        !b.node.occluded &&
+        b.fingerprint.role === fp.role &&
+        b.fingerprint.name === fp.name &&
+        b.fingerprint.tag === fp.tag
+    );
+
+    const matched =
+      candidates.find((c) => c.fingerprint.ordinal === fp.ordinal) ??
+      (candidates.length === 1 ? candidates[0] : undefined);
+
+    if (!matched) return undefined;
+
+    // Alias staleRef onto the newly mounted binding so caller & batch steps continue seamlessly!
+    const healedBinding: InternalNodeBinding = {
+      ...matched,
+      ref: staleRef,
+      node: { ...matched.node, ref: staleRef },
+    };
+    this.refToBinding.set(staleRef, healedBinding);
+    return healedBinding;
+  }
+
+  private async resolveOopIframeOffset(
+    parentPageSession: CdpSession,
+    childSession: CdpSession
+  ): Promise<{ x: number; y: number }> {
+    const frameTargetId = childSession.targetInfo?.targetId;
+    const childUrl = childSession.targetInfo?.url ?? '';
+
+    // Strategy 1: CDP DOM.getFrameOwner -> DOM.getBoxModel (exact content quad in top-level viewport)
+    if (frameTargetId) {
+      const owner = await parentPageSession
+        .send<{ backendNodeId?: number }>('DOM.getFrameOwner', { frameId: frameTargetId }, 1500)
+        .catch(() => null);
+      if (owner?.backendNodeId) {
+        const boxModel = await parentPageSession
+          .send<{ model?: { content?: number[] } }>(
+            'DOM.getBoxModel',
+            { backendNodeId: owner.backendNodeId },
+            1500
+          )
+          .catch(() => null);
+        const contentQuad = boxModel?.model?.content;
+        if (Array.isArray(contentQuad) && contentQuad.length >= 2) {
+          return { x: contentQuad[0], y: contentQuad[1] };
+        }
+      }
+    }
+
+    // Strategy 2: Match <iframe> element src inside parent document
+    if (childUrl) {
+      const rectEval = await parentPageSession
+        .send<{ result?: { value?: { x: number; y: number } | null } }>(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              const iframes = Array.from(document.querySelectorAll('iframe'));
+              const found = iframes.find(f => f.src && (${JSON.stringify(childUrl)}.startsWith(f.src) || f.src.startsWith(${JSON.stringify(childUrl)})));
+              if (!found) return null;
+              const r = found.getBoundingClientRect();
+              return { x: r.left + found.clientLeft, y: r.top + found.clientTop };
+            })()`,
+            returnByValue: true,
+          },
+          1500
+        )
+        .catch(() => null);
+      if (rectEval?.result?.value) {
+        return rectEval.result.value;
+      }
+    }
+
+    return { x: 0, y: 0 };
+  }
+
+  private async scanOopChildFrame(
+    parentPageSession: CdpSession,
+    childSession: CdpSession,
+    outNodes: SemanticNode[]
+  ): Promise<void> {
     try {
       await this.ensureInPageRuntime(childSession);
-      const evalRes = await childSession.send<{ result?: { value?: InPageScanPayload } }>(
-        'Runtime.evaluate',
-        {
-          expression: 'window.__bp.scan(true)',
-          returnByValue: true,
-        },
-        4000
-      );
+      const [offset, evalRes] = await Promise.all([
+        this.resolveOopIframeOffset(parentPageSession, childSession),
+        childSession.send<{ result?: { value?: InPageScanPayload } }>(
+          'Runtime.evaluate',
+          {
+            expression: 'window.__bp.scan(true)',
+            returnByValue: true,
+          },
+          4000
+        ),
+      ]);
       const payload = evalRes.result?.value;
       if (!payload || payload.nodes.length === 0) return;
 
       const sKey = childSession.sessionId ?? 'oop';
+      const roleNameCounts = new Map<string, number>();
+
       for (const raw of payload.nodes) {
         const mapKey = `${sKey}:${raw.bpId}`;
         let ref = this.bpKeyToRef.get(mapKey);
@@ -336,6 +468,30 @@ export class PerceptionEngine {
           ref = `e${this.nextRefCounter++}`;
           this.bpKeyToRef.set(mapKey, ref);
         }
+        const adjustedBox = {
+          x: Math.round((raw.rect.x + offset.x) * 10) / 10,
+          y: Math.round((raw.rect.y + offset.y) * 10) / 10,
+          width: raw.rect.width,
+          height: raw.rect.height,
+        };
+        const adjustedSafePoint = raw.safePoint
+          ? {
+              x: Math.round((raw.safePoint.x + offset.x) * 10) / 10,
+              y: Math.round((raw.safePoint.y + offset.y) * 10) / 10,
+            }
+          : undefined;
+
+        const rnKey = `${raw.inferredRole}::${raw.name}::${raw.tag}`;
+        const ordinal = roleNameCounts.get(rnKey) ?? 0;
+        roleNameCounts.set(rnKey, ordinal + 1);
+        const fingerprint: NodeFingerprint = {
+          role: raw.inferredRole,
+          name: raw.name,
+          tag: raw.tag,
+          placeholder: raw.placeholder,
+          ordinal,
+        };
+
         const node: SemanticNode = {
           ref,
           frameId: childSession.targetInfo?.targetId ?? 'oop-iframe',
@@ -349,8 +505,8 @@ export class PerceptionEngine {
           placeholder: raw.placeholder,
           interactive: raw.interactive,
           interactiveSource: raw.interactiveSource,
-          box: raw.rect,
-          safePoint: raw.safePoint,
+          box: adjustedBox,
+          safePoint: adjustedSafePoint,
           inViewport: raw.inViewport,
           paintOrder: 0,
           occluded: false,
@@ -360,14 +516,17 @@ export class PerceptionEngine {
           signature: `${raw.inferredRole}|${raw.name}|${raw.value ?? ''}|${JSON.stringify(raw.states)}`,
         };
         outNodes.push(node);
-        this.refToBinding.set(ref, {
+        const binding: InternalNodeBinding = {
           ref,
           bpId: raw.bpId,
           cdpSessionId: childSession.sessionId,
           frameId: node.frameId,
           backendNodeId: 0,
           node,
-        });
+          fingerprint,
+        };
+        this.refToBinding.set(ref, binding);
+        this.refFingerprints.set(ref, fingerprint);
       }
     } catch {
       // ignore detached transient iframe
@@ -409,7 +568,7 @@ export class PerceptionEngine {
       }));
 
     await pageSession.send('Runtime.evaluate', {
-      expression: `window.__bp.renderSomOverlay(${JSON.stringify(badges)})`,
+      expression: `window.__bp.setHudVisibility(false); window.__bp.renderSomOverlay(${JSON.stringify(badges)})`,
     });
 
     try {
@@ -424,7 +583,7 @@ export class PerceptionEngine {
     } finally {
       await pageSession
         .send('Runtime.evaluate', {
-          expression: 'window.__bp.clearSomOverlay()',
+          expression: 'window.__bp.clearSomOverlay(); window.__bp.setHudVisibility(true)',
         })
         .catch(() => {});
     }

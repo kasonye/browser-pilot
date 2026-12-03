@@ -87,10 +87,33 @@ const ARENA_HTML = `<!DOCTYPE html>
     <section class="panel">
       <h2>6. Rich-Text Iframe, Dropzone &amp; Popup Preview</h2>
       <iframe id="tinymce-mock" style="width:100%;height:70px;border:1px solid #94a3b8;"></iframe>
-      <div id="custom-dropzone" role="button" aria-label="Attachment Dropzone">Drop Case PDF Here</div>
+      <div id="custom-dropzone" role="button" aria-label="Attachment Dropzone">Drop Order PDF Here</div>
       <div id="upload-result">no-file</div>
       <button id="popup-preview-btn" class="btn" style="margin-top:8px;">Preview Letter Popup</button>
       <span id="popup-opener-status">idle</span>
+    </section>
+
+    <!-- 7. v0.2 Portal Combobox & Keystroke-Only Masked Date Input -->
+    <section class="panel">
+      <h2>7. Portal Combobox &amp; Masked Date Input</h2>
+      <div id="portal-combobox" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-label="Department Combobox" style="display:inline-block;padding:6px 12px;border:1px solid #64748b;border-radius:4px;cursor:pointer;">Select Department</div>
+      <span id="portal-combo-result">dept:none</span>
+      <div style="margin-top:8px;">
+        <input id="masked-date-input" type="text" aria-label="Effective Date Mask" placeholder="YYYYMMDD" />
+        <span id="masked-date-output">mask:empty</span>
+      </div>
+    </section>
+
+    <!-- 8. v0.2 React Remount Self-Healing, Spinner Quiescence & 40-Row Table Folding -->
+    <section class="panel">
+      <h2>8. Remount Healing, Spinner &amp; Table Folding</h2>
+      <div id="remount-form"></div>
+      <div id="remount-spinner" class="spinner-border" style="display:none;width:18px;height:18px;border:2px solid #2563eb;border-radius:50%;"></div>
+      <span id="remount-status">remount:idle</span>
+      <div style="margin-top:8px;">
+        <button id="render-table-btn" class="btn">Render 40-Row Grid</button>
+        <div id="large-table-host"></div>
+      </div>
     </section>
   </div>
 
@@ -229,6 +252,101 @@ const ARENA_HTML = `<!DOCTYPE html>
         popup.location.replace('/preview-popup?ready=' + d.data);
         document.getElementById('popup-opener-status').textContent = 'PREVIEW_OPENED:' + d.data;
       }
+    });
+
+    // 10. Custom Portal Combobox (mounts floating [role="listbox"] directly in document.body after 30ms)
+    const comboTrigger = document.getElementById('portal-combobox');
+    comboTrigger.addEventListener('click', () => {
+      if (document.getElementById('floating-portal-listbox')) return;
+      comboTrigger.setAttribute('aria-expanded', 'true');
+      setTimeout(() => {
+        const portal = document.createElement('div');
+        portal.id = 'floating-portal-listbox';
+        portal.setAttribute('role', 'listbox');
+        portal.style.cssText = 'position:fixed;left:40px;top:420px;width:200px;background:#fff;border:1px solid #334155;border-radius:6px;box-shadow:0 8px 20px rgba(0,0,0,0.2);z-index:2000;padding:4px;';
+        ['Engineering', 'Cybersecurity', 'Global Operations'].forEach((dept) => {
+          const opt = document.createElement('div');
+          opt.setAttribute('role', 'option');
+          opt.style.cssText = 'padding:6px 10px;cursor:pointer;';
+          opt.textContent = dept;
+          opt.addEventListener('click', () => {
+            comboTrigger.textContent = dept;
+            comboTrigger.setAttribute('aria-expanded', 'false');
+            document.getElementById('portal-combo-result').textContent = 'DEPT_SELECTED:' + dept;
+            portal.remove();
+          });
+          portal.appendChild(opt);
+        });
+        document.body.appendChild(portal);
+      }, 30);
+    });
+
+    // 11. Masked Date Input that REJECTS direct .value assignment unless driven by real keydown events!
+    const maskInput = document.getElementById('masked-date-input');
+    let digitStream = '';
+    maskInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Backspace') {
+        digitStream = '';
+        maskInput.value = '';
+        e.preventDefault();
+      } else if (/^[0-9]$/.test(e.key) && digitStream.length < 8) {
+        digitStream += e.key;
+        const formatted = digitStream.length === 8
+          ? digitStream.slice(0, 4) + '-' + digitStream.slice(4, 6) + '-' + digitStream.slice(6, 8)
+          : digitStream;
+        maskInput.value = formatted;
+        document.getElementById('masked-date-output').textContent = 'MASKED:' + formatted;
+        e.preventDefault();
+      }
+    });
+    maskInput.addEventListener('input', () => {
+      // Wipe direct programmatic .value assignments that bypassed keydown!
+      const expected = digitStream.length === 8
+        ? digitStream.slice(0, 4) + '-' + digitStream.slice(4, 6) + '-' + digitStream.slice(6, 8)
+        : digitStream;
+      if (maskInput.value !== expected) {
+        maskInput.value = expected;
+      }
+    });
+
+    // 12. React Full Subtree Unmount/Remount Trap + Transient Spinner Submit
+    let remountState = { name: '', email: '' };
+    function renderRemountForm() {
+      const host = document.getElementById('remount-form');
+      // Replacing innerHTML completely destroys old DOM nodes, invalidating naive element handles!
+      host.innerHTML =
+        '<input id="rm-name" type="text" aria-label="Applicant Name" value="' + remountState.name + '" style="width:110px;margin-right:4px;" />' +
+        '<input id="rm-email" type="text" aria-label="Contact Email" value="' + remountState.email + '" style="width:130px;margin-right:4px;" />' +
+        '<button id="rm-submit" class="btn">Async Spinner Submit</button>';
+
+      document.getElementById('rm-name').addEventListener('change', (e) => {
+        remountState.name = e.target.value;
+        // Trigger full subtree unmount + remount on change!
+        renderRemountForm();
+      });
+      document.getElementById('rm-email').addEventListener('input', (e) => {
+        remountState.email = e.target.value;
+      });
+      document.getElementById('rm-submit').addEventListener('click', () => {
+        const sp = document.getElementById('remount-spinner');
+        sp.style.display = 'inline-block';
+        document.getElementById('remount-status').textContent = 'loading...';
+        setTimeout(() => {
+          sp.style.display = 'none';
+          document.getElementById('remount-status').textContent = 'REMOUNT_OK:' + remountState.name + ':' + remountState.email;
+        }, 130);
+      });
+    }
+    renderRemountForm();
+
+    // 13. 40-Row Data Grid + Post-Table Pagination Button
+    document.getElementById('render-table-btn').addEventListener('click', () => {
+      let rowsHtml = '<table><thead><tr><th>ID</th><th>Item</th></tr></thead><tbody>';
+      for (let i = 1; i <= 40; i++) {
+        rowsHtml += '<tr><td>#' + i + '</td><td>Record Item ' + i + '</td></tr>';
+      }
+      rowsHtml += '</tbody></table><button id="next-page-btn" class="btn">Next Page &gt;</button>';
+      document.getElementById('large-table-host').innerHTML = rowsHtml;
     });
   </script>
 </body>
