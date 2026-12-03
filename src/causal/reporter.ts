@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ActionReceipt, AssertResult } from '../protocol/ipc.js';
+import type {
+  ActionReceipt,
+  AssertOptions,
+  AssertResult,
+  ResolvedTargetMeta,
+} from '../protocol/ipc.js';
 
 export interface TrajectoryEntry {
   stepNumber: number;
@@ -8,13 +13,49 @@ export interface TrajectoryEntry {
   kind: 'action' | 'assert';
   receipt?: ActionReceipt;
   assertion?: AssertResult;
+  assertOptions?: AssertOptions;
+  assertTarget?: ResolvedTargetMeta;
   screenshotBase64?: string;
 }
 
+function escapeRegex(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function synthesizePlaywrightLocator(t: ResolvedTargetMeta): string {
+  if (t.testId) {
+    return `page.getByTestId(${JSON.stringify(t.testId)})`;
+  }
+  if (t.domId) {
+    const safeId = t.domId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `page.locator(${JSON.stringify(`[id="${safeId}"]`)})`;
+  }
+  if (
+    (t.interactiveSource === 'native' ||
+      t.interactiveSource === 'aria' ||
+      t.interactiveSource === 'editable') &&
+    t.name
+  ) {
+    const base = `page.getByRole(${JSON.stringify(t.role)}, { name: ${JSON.stringify(t.name)} })`;
+    return t.ordinal ? `${base}.nth(${t.ordinal})` : base;
+  }
+  if (t.placeholder) {
+    const base = `page.getByPlaceholder(${JSON.stringify(t.placeholder)})`;
+    return t.ordinal ? `${base}.nth(${t.ordinal})` : base;
+  }
+  if (t.name) {
+    const base = `page.getByText(${JSON.stringify(t.name)}, { exact: true })`;
+    return t.ordinal ? `${base}.nth(${t.ordinal})` : base;
+  }
+  const fallback = `page.locator(${JSON.stringify(t.tag)})`;
+  return t.ordinal ? `${fallback}.nth(${t.ordinal})` : `${fallback}.first()`;
+}
+
 /**
- * Step-by-Step Visual Evidence & Spec Exporter:
- * Records the live testing trajectory and exports standalone HTML visual verification reports
- * AND optional deterministic Playwright .spec.ts regression scripts.
+ * Step-by-Step Visual Evidence & Production-Grade Playwright Spec Compiler:
+ * Records the live testing trajectory (preserving pre-action resolved target locators even across
+ * page navigations or modal closures) and exports standalone HTML visual verification reports
+ * AND runnable Playwright .spec.ts regression tests.
  */
 export class TrajectoryReporter {
   private readonly entries: TrajectoryEntry[] = [];
@@ -29,12 +70,18 @@ export class TrajectoryReporter {
     });
   }
 
-  recordAssertion(assertion: AssertResult): void {
+  recordAssertion(
+    assertion: AssertResult,
+    assertOptions?: AssertOptions,
+    assertTarget?: ResolvedTargetMeta
+  ): void {
     this.entries.push({
       stepNumber: this.entries.length + 1,
       timestamp: Date.now(),
       kind: 'assert',
       assertion,
+      assertOptions,
+      assertTarget,
     });
   }
 
@@ -74,8 +121,9 @@ export class TrajectoryReporter {
           ...r.telemetry.consoleAnomalies.map((c) => `<li class="err-item">[${c.level.toUpperCase()}] ${escapeHtml(c.text)}</li>`),
         ].join('');
 
+        const shotMime = entry.screenshotBase64?.startsWith('iVBOR') ? 'image/png' : 'image/webp';
         const shotHtml = entry.screenshotBase64
-          ? `<img class="step-shot" src="data:image/webp;base64,${entry.screenshotBase64}" alt="Step ${entry.stepNumber}" />`
+          ? `<img class="step-shot" src="data:${shotMime};base64,${entry.screenshotBase64}" alt="Step ${entry.stepNumber}" />`
           : '';
 
         return `<div class="card">
@@ -146,31 +194,131 @@ export class TrajectoryReporter {
     for (const entry of this.entries) {
       if (entry.kind === 'action' && entry.receipt?.ok) {
         const a = entry.receipt.action;
-        const targetNode = a.ref
-          ? entry.receipt.snapshot.nodes.find((n) => n.ref === a.ref)
-          : undefined;
+        const target = entry.receipt.resolvedTarget;
+        const destTarget = entry.receipt.resolvedDestTarget;
+        const loc = target ? synthesizePlaywrightLocator(target) : undefined;
 
-        if (a.op === 'goto' && a.value) {
-          lines.push(`  await page.goto(${JSON.stringify(a.value)});`);
-        } else if (a.op === 'click' && targetNode) {
-          lines.push(
-            `  await page.getByRole(${JSON.stringify(targetNode.role)}, { name: ${JSON.stringify(
-              targetNode.name
-            )} }).click();`
-          );
-        } else if (a.op === 'fill' && targetNode && a.value !== undefined) {
-          lines.push(
-            `  await page.getByRole(${JSON.stringify(targetNode.role)}, { name: ${JSON.stringify(
-              targetNode.name
-            )} }).fill(${JSON.stringify(a.value)});`
-          );
-        } else if (a.op === 'press' && a.value) {
-          lines.push(`  await page.keyboard.press(${JSON.stringify(a.value)});`);
+        if (a.stepNote) {
+          lines.push(`  // ${a.stepNote.replace(/\r?\n/g, ' ')}`);
         }
-      } else if (entry.kind === 'assert' && entry.assertion?.passed) {
-        for (const c of entry.assertion.checks) {
-          if (c.name === 'visibleText') {
-            lines.push(`  await expect(page.getByText(${JSON.stringify(c.detail)})).toBeVisible();`);
+
+        switch (a.op) {
+          case 'goto':
+            if (a.value) lines.push(`  await page.goto(${JSON.stringify(a.value)});`);
+            break;
+          case 'reload':
+            lines.push(`  await page.reload();`);
+            break;
+          case 'back':
+            lines.push(`  await page.goBack();`);
+            break;
+          case 'forward':
+            lines.push(`  await page.goForward();`);
+            break;
+          case 'wait':
+            lines.push(`  await page.waitForTimeout(${Math.max(10, Number(a.value ?? 200))});`);
+            break;
+          case 'click':
+            if (loc) lines.push(`  await ${loc}.click();`);
+            break;
+          case 'dblclick':
+            if (loc) lines.push(`  await ${loc}.dblclick();`);
+            break;
+          case 'rightclick':
+            if (loc) lines.push(`  await ${loc}.click({ button: 'right' });`);
+            break;
+          case 'hover':
+            if (loc) lines.push(`  await ${loc}.hover();`);
+            break;
+          case 'fill':
+          case 'type':
+            if (loc && a.value !== undefined) {
+              lines.push(`  await ${loc}.fill(${JSON.stringify(a.value)});`);
+              if (a.submit) lines.push(`  await ${loc}.press('Enter');`);
+            } else if (!loc && a.value !== undefined) {
+              lines.push(`  await page.keyboard.type(${JSON.stringify(a.value)});`);
+              if (a.submit) lines.push(`  await page.keyboard.press('Enter');`);
+            }
+            break;
+          case 'select':
+            if (loc && a.value !== undefined) {
+              if (target?.tag === 'select') {
+                lines.push(`  await ${loc}.selectOption({ label: ${JSON.stringify(a.value)} });`);
+              } else {
+                // Non-native Portal Combobox (AntD / MUI / Radix / custom role="combobox")
+                lines.push(`  await ${loc}.click();`);
+                lines.push(`  await page.getByRole("option", { name: ${JSON.stringify(a.value)} }).click();`);
+              }
+            }
+            break;
+          case 'check':
+            if (loc) lines.push(`  await ${loc}.check();`);
+            break;
+          case 'uncheck':
+            if (loc) lines.push(`  await ${loc}.uncheck();`);
+            break;
+          case 'upload': {
+            const filesList = a.files && a.files.length > 0 ? a.files : a.value ? [a.value] : [];
+            if (loc && filesList.length > 0) {
+              const arg = filesList.length === 1 ? JSON.stringify(filesList[0]) : JSON.stringify(filesList);
+              if (target?.tag === 'input' && target.inputType === 'file') {
+                lines.push(`  await ${loc}.setInputFiles(${arg});`);
+              } else {
+                lines.push(
+                  `  const [fileChooser] = await Promise.all([page.waitForEvent('filechooser'), ${loc}.click()]);`
+                );
+                lines.push(`  await fileChooser.setFiles(${arg});`);
+              }
+            }
+            break;
+          }
+          case 'press':
+            if (loc) {
+              lines.push(`  await ${loc}.press(${JSON.stringify(a.value ?? 'Enter')});`);
+            } else {
+              lines.push(`  await page.keyboard.press(${JSON.stringify(a.value ?? 'Enter')});`);
+            }
+            break;
+          case 'drag':
+            if (loc && destTarget) {
+              const dstLoc = synthesizePlaywrightLocator(destTarget);
+              lines.push(`  await ${loc}.dragTo(${dstLoc});`);
+            }
+            break;
+        }
+      } else if (entry.kind === 'assert' && entry.assertion?.passed && entry.assertOptions) {
+        const opts = entry.assertOptions;
+        const targetLoc = entry.assertTarget ? synthesizePlaywrightLocator(entry.assertTarget) : undefined;
+
+        if (opts.visibleText) {
+          lines.push(`  await expect(page.getByText(${JSON.stringify(opts.visibleText)}).first()).toBeVisible();`);
+        }
+        if (opts.hiddenText) {
+          lines.push(`  await expect(page.getByText(${JSON.stringify(opts.hiddenText)})).toBeHidden();`);
+        }
+        if (opts.urlIncludes) {
+          lines.push(`  await expect(page).toHaveURL(new RegExp(${JSON.stringify(escapeRegex(opts.urlIncludes))}));`);
+        }
+        if (targetLoc && opts.expectedValue !== undefined) {
+          lines.push(`  await expect(${targetLoc}).toHaveValue(${JSON.stringify(opts.expectedValue)});`);
+        }
+        if (targetLoc && opts.expectedState) {
+          switch (opts.expectedState) {
+            case 'disabled':
+              lines.push(`  await expect(${targetLoc}).toBeDisabled();`);
+              break;
+            case 'enabled':
+              lines.push(`  await expect(${targetLoc}).toBeEnabled();`);
+              break;
+            case 'checked':
+              lines.push(`  await expect(${targetLoc}).toBeChecked();`);
+              break;
+            case 'unchecked':
+              lines.push(`  await expect(${targetLoc}).not.toBeChecked();`);
+              break;
+            case 'visible':
+              lines.push(`  await expect(${targetLoc}).toBeVisible();`);
+              break;
           }
         }
       }

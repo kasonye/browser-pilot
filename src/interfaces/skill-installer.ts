@@ -52,8 +52,17 @@ ${cliCommand} batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref
 
 ### 4. Assert, Fault Chaos Mocking, Emulation & Export Report
 \`\`\`bash
-# Assert UI state + zero API/Console errors + zero UI rendering smells (--clean-ui)
-${cliCommand} assert --visible "Saved Successfully" --no-errors --clean-ui
+# Assert UI state + zero API/Console errors + clean UI + downloaded file + perf budget
+${cliCommand} assert --visible "Saved Successfully" --no-errors --clean-ui --max-api-ms 1500 --max-cls 0.1
+${cliCommand} assert --downloaded "*.csv"
+
+# Pixel-level visual baseline regression diff (zero external deps!)
+${cliCommand} baseline save checkout-ui
+${cliCommand} assert --visual-match checkout-ui --max-diff 0.5
+
+# Pre-arm confirm/prompt dialog policy (e.g. test Cancel or custom prompt input)
+${cliCommand} dialog --dismiss
+${cliCommand} dialog --accept --prompt "Duplicate order"
 
 # Live network fault chaos & retry testing (--once auto-expires after 1 hit!)
 ${cliCommand} mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once

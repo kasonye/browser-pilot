@@ -103,19 +103,37 @@ export class PerceptionEngine {
       lastMutationTs: 0,
       nodes: [],
       uiAnomalies: [],
+      perfMetrics: { cls: 0, longTaskCount: 0, maxLongTaskMs: 0 },
     };
 
-    // Step 2: Parallel CDP DOMSnapshot (paintOrders + backendNodeId) & Accessibility.getFullAXTree
-    const [domSnapRes, axTreeRes] = await Promise.all([
-      pageSession
-        .send<any>('DOMSnapshot.captureSnapshot', {
-          computedStyles: ['display', 'visibility', 'pointer-events'],
-          includePaintOrder: true,
-          includeDOMRects: false,
-        })
-        .catch(() => null),
-      pageSession.send<{ nodes?: any[] }>('Accessibility.getFullAXTree').catch(() => ({ nodes: [] })),
-    ]);
+    // Prune ref maps across cross-origin navigations or ultra-long 4,000+ element sessions
+    if (this.lastUrl && this.bpKeyToRef.size > 4000) {
+      this.bpKeyToRef.clear();
+      this.refFingerprints.clear();
+    } else if (this.lastUrl) {
+      try {
+        if (new URL(probeData.url).origin !== new URL(this.lastUrl).origin) {
+          this.bpKeyToRef.clear();
+          this.refFingerprints.clear();
+        }
+      } catch {
+        // ignore non-standard URLs like about:blank
+      }
+    }
+
+    // Step 2: Parallel CDP DOMSnapshot & Accessibility.getFullAXTree (skipped on Firefox BiDi to save 20ms!)
+    const [domSnapRes, axTreeRes] = mux.isBiDi
+      ? [null, { nodes: [] }]
+      : await Promise.all([
+          pageSession
+            .send<any>('DOMSnapshot.captureSnapshot', {
+              computedStyles: ['display', 'visibility', 'pointer-events'],
+              includePaintOrder: true,
+              includeDOMRects: false,
+            })
+            .catch(() => null),
+          pageSession.send<{ nodes?: any[] }>('Accessibility.getFullAXTree').catch(() => ({ nodes: [] })),
+        ]);
 
     // Map data-bp-id -> { backendNodeId, paintOrder, frameId } from DOMSnapshot
     const bpIdToCdp = new Map<number, CdpDomSnapshotNode>();
@@ -241,6 +259,10 @@ export class PerceptionEngine {
         raw.occluded ? 'occ' : 'vis',
       ].join('|');
 
+      const rnKey = `${finalRole}::${finalName}::${raw.tag}`;
+      const ordinal = roleNameCounts.get(rnKey) ?? 0;
+      roleNameCounts.set(rnKey, ordinal + 1);
+
       const semanticNode: SemanticNode = {
         ref,
         frameId: cdpMeta?.frameId ?? 'main',
@@ -248,6 +270,9 @@ export class PerceptionEngine {
         backendNodeId,
         tag: raw.tag,
         inputType: raw.inputType,
+        domId: raw.domId,
+        testId: raw.testId,
+        ordinal,
         role: finalRole,
         name: finalName,
         value: finalValue,
@@ -267,10 +292,6 @@ export class PerceptionEngine {
         scrollable: raw.scrollable,
         signature,
       };
-
-      const rnKey = `${finalRole}::${finalName}::${raw.tag}`;
-      const ordinal = roleNameCounts.get(rnKey) ?? 0;
-      roleNameCounts.set(rnKey, ordinal + 1);
 
       const fingerprint: NodeFingerprint = {
         role: finalRole,
@@ -341,6 +362,7 @@ export class PerceptionEngine {
       focusedRef,
       nodes: semanticNodes,
       ...(uiAnomalies.length > 0 ? { uiAnomalies } : {}),
+      perfMetrics: probeData.perfMetrics,
       delta,
       somImagePath,
     };

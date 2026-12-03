@@ -8,6 +8,8 @@ export interface RawProbedNode {
   bpId: number;
   tag: string;
   inputType?: string;
+  domId?: string;
+  testId?: string;
   explicitRole?: string;
   inferredRole: string;
   name: string;
@@ -63,6 +65,11 @@ export interface InPageScanPayload {
   focusedBpId?: number;
   nodes: RawProbedNode[];
   uiAnomalies: RawUiAnomaly[];
+  perfMetrics: {
+    cls: number;
+    longTaskCount: number;
+    maxLongTaskMs: number;
+  };
 }
 
 declare global {
@@ -123,10 +130,46 @@ class BrowserPilotInPageRuntime {
   private readonly idToEl = new Map<number, WeakRef<Element>>();
   public mutationSeq = 0;
   public lastMutationTs = performance.now();
+  public clsScore = 0;
+  public longTaskCount = 0;
+  public maxLongTaskMs = 0;
   private observerInstalled = false;
 
   constructor() {
     this.installMutationTracker();
+    this.installPerfTrackers();
+  }
+
+  private installPerfTrackers(): void {
+    if (typeof PerformanceObserver === 'undefined') return;
+    try {
+      const supported = PerformanceObserver.supportedEntryTypes ?? [];
+      if (supported.includes('layout-shift')) {
+        const clsObs = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries() as any[]) {
+            if (!entry.hadRecentInput && typeof entry.value === 'number') {
+              this.clsScore += entry.value;
+            }
+          }
+        });
+        clsObs.observe({ type: 'layout-shift', buffered: true });
+      }
+      if (supported.includes('longtask')) {
+        const ltObs = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            if (entry.duration >= 100) {
+              this.longTaskCount++;
+              if (entry.duration > this.maxLongTaskMs) {
+                this.maxLongTaskMs = Math.round(entry.duration);
+              }
+            }
+          }
+        });
+        ltObs.observe({ type: 'longtask', buffered: true });
+      }
+    } catch {
+      // Ignore unsupported PerformanceObserver entry types
+    }
   }
 
   private installMutationTracker(): void {
@@ -666,10 +709,20 @@ class BrowserPilotInPageRuntime {
             ? this.extractAccessibleName(el, fw.labelHint)
             : directText.slice(0, 140);
 
+          const rawId = el.id?.trim();
+          const domId = rawId && !rawId.startsWith('__bp_') ? rawId : undefined;
+          const testId =
+            el.getAttribute('data-testid') ||
+            el.getAttribute('data-test') ||
+            el.getAttribute('data-cy') ||
+            undefined;
+
           nodes.push({
             bpId,
             tag: tag.toLowerCase(),
             inputType,
+            domId,
+            testId,
             explicitRole,
             inferredRole: !interactive && !isLandmark && directText ? 'text' : inferredRole,
             name,
@@ -766,6 +819,11 @@ class BrowserPilotInPageRuntime {
       focusedBpId,
       nodes,
       uiAnomalies,
+      perfMetrics: {
+        cls: Math.round(this.clsScore * 1000) / 1000,
+        longTaskCount: this.longTaskCount,
+        maxLongTaskMs: this.maxLongTaskMs,
+      },
     };
   }
 
@@ -1418,6 +1476,130 @@ class BrowserPilotInPageRuntime {
 
   public clearSomOverlay(): void {
     document.getElementById(SOM_ROOT_ID)?.remove();
+  }
+
+  /**
+   * Hardware-Accelerated In-Browser Pixel Visual Regression Diff:
+   * Uses the browser's own C++ image decoder & <canvas> to compare baseline vs current screenshot
+   * in < 10ms with ZERO external Node dependencies (no sharp/canvas/pixelmatch needed!).
+   */
+  public async computeVisualDiff(
+    baselineB64: string,
+    currentB64: string
+  ): Promise<{
+    width: number;
+    height: number;
+    diffPixels: number;
+    totalPixels: number;
+    diffPercent: number;
+    boundingBox?: { x: number; y: number; width: number; height: number };
+    diffPngBase64: string;
+  }> {
+    const loadImg = (b64: string): Promise<HTMLImageElement> =>
+      new Promise((resolve, reject) => {
+        const img = new Image();
+        const mime = b64.startsWith('iVBOR') ? 'image/png' : 'image/webp';
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('Failed to decode screenshot image in browser'));
+        img.src = `data:${mime};base64,${b64}`;
+      });
+
+    const [imgA, imgB] = await Promise.all([loadImg(baselineB64), loadImg(currentB64)]);
+    const w = Math.max(1, Math.min(imgA.naturalWidth, imgB.naturalWidth));
+    const h = Math.max(1, Math.min(imgA.naturalHeight, imgB.naturalHeight));
+
+    const canvasA = document.createElement('canvas');
+    canvasA.width = w;
+    canvasA.height = h;
+    const ctxA = canvasA.getContext('2d', { willReadFrequently: true })!;
+    ctxA.drawImage(imgA, 0, 0);
+    const dataA = ctxA.getImageData(0, 0, w, h).data;
+
+    const canvasB = document.createElement('canvas');
+    canvasB.width = w;
+    canvasB.height = h;
+    const ctxB = canvasB.getContext('2d', { willReadFrequently: true })!;
+    ctxB.drawImage(imgB, 0, 0);
+    const outImgData = ctxB.getImageData(0, 0, w, h);
+    const dataB = outImgData.data;
+
+    let diffPixels = 0;
+    let minX = w;
+    let minY = h;
+    let maxX = -1;
+    let maxY = -1;
+
+    for (let y = 0; y < h; y++) {
+      const rowOffset = y * w * 4;
+      for (let x = 0; x < w; x++) {
+        const idx = rowOffset + x * 4;
+        const delta =
+          Math.abs(dataA[idx] - dataB[idx]) +
+          Math.abs(dataA[idx + 1] - dataB[idx + 1]) +
+          Math.abs(dataA[idx + 2] - dataB[idx + 2]);
+
+        if (delta > 36) {
+          diffPixels++;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+          // Highlight changed pixel in vivid crimson red (#ff1e56)
+          dataB[idx] = 255;
+          dataB[idx + 1] = 30;
+          dataB[idx + 2] = 86;
+          dataB[idx + 3] = 255;
+        } else {
+          // Dim unchanged background slightly so red diff regions pop out visually
+          dataB[idx] = Math.round(dataB[idx] * 0.45 + 245 * 0.55);
+          dataB[idx + 1] = Math.round(dataB[idx + 1] * 0.45 + 247 * 0.55);
+          dataB[idx + 2] = Math.round(dataB[idx + 2] * 0.45 + 250 * 0.55);
+        }
+      }
+    }
+
+    // Account for dimension mismatch if viewport resized between baseline and current
+    const maxTotalPixels = Math.max(
+      imgA.naturalWidth * imgA.naturalHeight,
+      imgB.naturalWidth * imgB.naturalHeight,
+      1
+    );
+    const sizeMismatchPixels = Math.max(0, maxTotalPixels - w * h);
+    const totalDiffPixels = diffPixels + sizeMismatchPixels;
+
+    ctxB.putImageData(outImgData, 0, 0);
+
+    let boundingBox: { x: number; y: number; width: number; height: number } | undefined;
+    if (maxX >= minX && maxY >= minY) {
+      boundingBox = {
+        x: minX,
+        y: minY,
+        width: maxX - minX + 1,
+        height: maxY - minY + 1,
+      };
+      ctxB.strokeStyle = '#dc2626';
+      ctxB.lineWidth = 2;
+      ctxB.strokeRect(
+        Math.max(0, boundingBox.x - 3),
+        Math.max(0, boundingBox.y - 3),
+        boundingBox.width + 6,
+        boundingBox.height + 6
+      );
+    }
+
+    const dataUrl = canvasB.toDataURL('image/png');
+    const diffPngBase64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    const diffPercent = Math.round((totalDiffPixels / maxTotalPixels) * 10000) / 100;
+
+    return {
+      width: w,
+      height: h,
+      diffPixels: totalDiffPixels,
+      totalPixels: maxTotalPixels,
+      diffPercent,
+      boundingBox,
+      diffPngBase64,
+    };
   }
 }
 

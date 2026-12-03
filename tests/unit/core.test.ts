@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { synthesizePlaywrightLocator } from '../../src/causal/reporter.js';
 import { installAgentSkills } from '../../src/interfaces/skill-installer.js';
 import { computeSnapshotDelta, formatSnapshotText } from '../../src/perception/differ.js';
 import type { SemanticNode } from '../../src/protocol/snapshot.js';
@@ -81,5 +82,50 @@ describe('Incremental Structural Delta & Skill Installer Unit Tests', () => {
     } finally {
       fs.rmSync(tmpProj, { recursive: true, force: true });
     }
+  });
+
+  it('synthesizes strict-mode-safe Playwright locators across testId, domId, ARIA role, and React div onClick', () => {
+    expect(
+      synthesizePlaywrightLocator({
+        ref: 'e1',
+        tag: 'button',
+        role: 'button',
+        name: 'Save',
+        testId: 'save-btn',
+        interactiveSource: 'native',
+      })
+    ).toBe(`page.getByTestId("save-btn")`);
+
+    expect(
+      synthesizePlaywrightLocator({
+        ref: 'e2',
+        tag: 'input',
+        role: 'textbox',
+        name: 'Order Ref',
+        domId: 'order:ref-01',
+        interactiveSource: 'native',
+      })
+    ).toBe(`page.locator("[id=\\"order:ref-01\\"]")`);
+
+    expect(
+      synthesizePlaywrightLocator({
+        ref: 'e3',
+        tag: 'button',
+        role: 'button',
+        name: 'Delete',
+        interactiveSource: 'native',
+        ordinal: 2,
+      })
+    ).toBe(`page.getByRole("button", { name: "Delete" }).nth(2)`);
+
+    expect(
+      synthesizePlaywrightLocator({
+        ref: 'e4',
+        tag: 'div',
+        role: 'button',
+        name: 'Quick Approve Item',
+        interactiveSource: 'react',
+      })
+    ).toBe(`page.getByText("Quick Approve Item", { exact: true })`);
   });
 });

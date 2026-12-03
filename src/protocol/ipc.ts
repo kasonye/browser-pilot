@@ -102,10 +102,25 @@ export interface CausalVerification {
   diagnostic?: string;
 }
 
+export interface ResolvedTargetMeta {
+  ref: string;
+  tag: string;
+  inputType?: string;
+  role: string;
+  name: string;
+  domId?: string;
+  testId?: string;
+  placeholder?: string;
+  interactiveSource?: string;
+  ordinal?: number;
+}
+
 export interface ActionReceipt {
   ok: boolean;
   status: 'OK' | 'NO_EFFECT' | 'SOFT_ERROR_DETECTED' | 'HTTP_ERROR_DETECTED' | 'CONSOLE_ERROR_DETECTED' | 'ERROR';
   action: ActionCommand;
+  resolvedTarget?: ResolvedTargetMeta;
+  resolvedDestTarget?: ResolvedTargetMeta;
   durationMs: number;
   evalResult?: unknown;
   causal: CausalVerification;
@@ -138,7 +153,30 @@ export interface AssertOptions {
   noNetworkErrors?: boolean;
   noConsoleErrors?: boolean;
   noUiAnomalies?: boolean;
+  downloadedFile?: string;
+  visualBaseline?: string;
+  maxDiffPercent?: number;
+  diffOutPath?: string;
+  maxApiLatencyMs?: number;
+  maxCls?: number;
   note?: string;
+}
+
+export interface DialogPolicy {
+  action: 'accept' | 'dismiss';
+  promptText?: string;
+  once?: boolean;
+}
+
+export interface VisualDiffResult {
+  name: string;
+  width: number;
+  height: number;
+  diffPixels: number;
+  totalPixels: number;
+  diffPercent: number;
+  boundingBox?: { x: number; y: number; width: number; height: number };
+  diffImagePath?: string;
 }
 
 export interface MockRuleInput {
@@ -213,6 +251,9 @@ export type DaemonMethod =
   | 'session.saveState'
   | 'session.loadState'
   | 'session.emulate'
+  | 'session.dialog'
+  | 'visual.saveBaseline'
+  | 'visual.diffBaseline'
   | 'observe'
   | 'act'
   | 'batch'

@@ -67,6 +67,7 @@ Browser-Pilot 从底层协议与页面微内核层面一次性解决了上述问
 - **免疫长连接且感知 Spinner 的自适应微静默**：仅追踪当前动作因果派生的非流式 `fetch/XHR` 归零 + 可见加载指示器（`aria-busy`、`.spinner-border`、`.ant-spin-spinning`）退场 + 双 `rAF` 帧稳定，彻底告别 SSE / WebSocket 页面假死与骨架屏抢跑。
 - **全栈异常回传与 `< 1.5ms` 前端 UI 坏味道自动体检**：每步回执自动附带 `HTTP 4xx/5xx`、未捕获异常、**`HTTP 200` JSON 业务软报错**，并在不消耗任何视觉 Token 的前提下自动揪出模板脏值泄漏（`undefined` / `NaN` / `[object Object]` / `Invalid Date`）、破损图片（`naturalWidth === 0`）、意外横向滚动条溢出与交互按钮重叠碰撞。
 - **双核动态网络拦截与故障混沌注入（`bp mock`）+ 一键环境仿真（`bp emulate`）**：无需改动后端代码，即可在 Chromium 与 Firefox 中动态注入 `503` 报错、弱网延迟、断网阻断以及 `--once` 单次瞬态故障（精准测试前端重试恢复逻辑），并支持一键切换移动端视口、暗黑模式、离线断网、跨时区与多语言环境。
+- **零依赖硬件加速视觉回归对比、原生弹窗分支预设与生产级 `.spec.ts` 编译（`v0.5`）**：复用浏览器内生 C++ `<canvas>` 解码管线在 `< 10ms` 内完成像素级视觉基准对比并生成红框高亮差异图（零 `sharp / canvas` 外部依赖）；支持预设 `confirm / prompt` 确认/取消及输入文本、文件导出下载落盘核验（`--downloaded`）、慢接口与 `CLS` 布局偏移性能预算卡点，并将真实探索轨迹编译为开箱即跑的 Playwright `.spec.ts` 回归脚本。
 
 ---
 
@@ -192,10 +193,14 @@ bp act select e8 "Urgent Priority"
 bp act upload e42 ./sample.pdf
 bp batch '[{"op":"fill","ref":"e3","value":"alice"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
 
-# 4. 动态故障混沌注入、全栈复合断言与验收报告导出
+# 4. 动态故障混沌注入、视觉基准对比、弹窗预设、全栈复合断言与报告导出
 bp mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once
 bp unmock all
-bp assert --visible "保存成功" --no-errors --clean-ui
+bp dialog --dismiss
+bp dialog --accept --prompt "重复订单退回"
+bp baseline save checkout-ui
+bp baseline diff checkout-ui --out ./reports/diff.png
+bp assert --visible "保存成功" --downloaded "*.csv" --visual-match checkout-ui --max-api-ms 1500 --max-cls 0.1 --no-errors --clean-ui
 bp net --anomalies
 bp net --req <reqId>
 bp handoff --message "请在浏览器中手动完成扫码/验证码后按回车继续"
@@ -208,18 +213,18 @@ bp report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
 
 | 工具名 | 功能职责 |
 | :--- | :--- |
-| `bp_session` | 会话开启（`open`）、现有浏览器附着（`attach`）、多维环境仿真（`emulate`：移动视口/暗黑模式/断网/时区/语言）、多标签切换与登录态存取 |
-| `bp_observe` | 获取全量/增量语义快照（含自动 `[UI Anomalies]` 坏味道体检）、局部作用域裁剪、关键字定位与 Set-of-Mark 视觉标注截图 |
+| `bp_session` | 会话开启（`open`）、浏览器附着（`attach`）、环境仿真（`emulate`）、原生弹窗预设（`dialog`）、视觉基准保存/对比（`save_baseline / diff_baseline`）、标签与登录态管理 |
+| `bp_observe` | 获取全量/增量语义快照（含自动 `[UI Anomalies]` 坏味道与 Web Vitals 采集）、局部裁剪、关键字检索与 Set-of-Mark 视觉标注截图 |
 | `bp_act` | 执行单步物理动作（`click / fill / select / upload / press / drag / scroll / goto / eval`）或受保护 `steps[]` 微批序列 |
-| `bp_assert` | 断言页面可见文案、控件值/状态、URL、零接口/控制台报错及 `noUiAnomalies` 零前端坏味道，并记入验收轨迹 |
+| `bp_assert` | 断言可见文案、控件状态、URL、下载落盘（`downloadedFile`）、像素级视觉回归（`visualBaseline`）、慢接口/`CLS` 性能预算及零异常 |
 | `bp_telemetry` | 按请求 ID 下钻查看异常 API 报文，或动态添加/清除网络 Mock 与 `--once` 故障混沌规则 |
-| `bp_report` | 一键导出独立可视化 HTML 测试验收报告及标准 Playwright `.spec.ts` 回归脚本 |
+| `bp_report` | 一键导出独立可视化 HTML 测试验收报告及开箱可跑的生产级 Playwright `.spec.ts` 回归脚本 |
 
 ---
 
 ## 本地开发与魔鬼靶场测试
 
-本仓库内置了一套覆盖 **16 大 Chromium CDP 场景 + 7 大 Firefox WebDriver BiDi 跨内核场景**（活跃 SSE 长连接、无 ARIA 的 React Fiber 组件、`_valueTracker` 受控输入陷阱、Z-Index 遮罩与角标局部遮挡、水合间隙自动重试与死按钮 `NO_EFFECT` 检测、`HTTP 200` 业务软报错熔断、Portal 浮层下拉框、掩码输入框物理键流回退、React 卸载重挂自愈、40 行大表格折叠、`--once` 503 混沌故障自恢复、UI 坏味道扫描与跨时区移动端仿真）的自动化真机靶场（`tests/arena/`）：
+本仓库内置了一套覆盖 **18 大 Chromium CDP 场景 + 8 大 Firefox WebDriver BiDi 跨内核场景**（活跃 SSE 长连接、无 ARIA 的 React Fiber 组件、`_valueTracker` 受控输入陷阱、Z-Index 遮罩与角标局部遮挡、水合间隙自动重试与死按钮 `NO_EFFECT` 检测、`HTTP 200` 业务软报错熔断、Portal 浮层下拉框、掩码输入框物理键流回退、React 卸载重挂自愈、40 行大表格折叠、`--once` 503 混沌故障自恢复、UI 坏味道扫描、跨时区移动端仿真、`confirm/prompt` 分支预设、CSV 自动下载核验、像素级视觉回归对比与 `.spec.ts` 编译校验）的自动化真机靶场（`tests/arena/`）：
 
 ```bash
 npm run build       # 编译页面内微内核、守护进程、CLI、MCP 与 MV3 扩展

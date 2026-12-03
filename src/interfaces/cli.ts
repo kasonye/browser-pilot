@@ -10,6 +10,7 @@ import type {
   MockRuleInfo,
   MockRuleInput,
   NetworkRecord,
+  VisualDiffResult,
 } from '../protocol/ipc.js';
 import { installAgentSkills } from './skill-installer.js';
 
@@ -35,6 +36,8 @@ const BOOLEAN_FLAGS = new Set([
   'clear',
   'once',
   'abort',
+  'accept',
+  'dismiss',
   'offline',
   'online',
   'all',
@@ -113,10 +116,12 @@ Usage:
   bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
   bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
   bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>]
+  bp dialog [--accept | --dismiss] [--prompt <text>] [--once] [--clear] [-s <session>]
+  bp baseline <save|diff> <name> [--out <diff.png>] [-s <session>]
   bp obs [--full] [--no-fold] [--scope <ref>] [--find <text>] [--som <file.webp>] [-s <session>]
   bp act <op> [ref] [value] [--submit] [--shot] [--note <stepDesc>] [-s <session>]
   bp batch '<jsonStepsArray>' | --file <steps.json> [-s <session>]
-  bp assert [--visible <text>] [--hidden <text>] [--ref <eN>] [--val <str>] [--state <st>] [--no-errors] [--clean-ui]
+  bp assert [--visible <t>] [--hidden <t>] [--ref <eN>] [--val <v>] [--state <st>] [--downloaded <pat>] [--visual-match <name>] [--max-diff <pct>] [--max-api-ms <ms>] [--max-cls <n>] [--no-errors] [--clean-ui]
   bp mock <urlPattern> [--method <M>] [--status <code|503>] [--body <str>] [--delay <ms>] [--abort] [--once | --times <N>]
   bp unmock [idOrPatternOrAll] | bp mocks [-s <session>]
   bp net [--last <N>] [--req <reqId>] [--anomalies] [--clear] [-s <session>]
@@ -363,11 +368,59 @@ async function main(): Promise<void> {
         noNetworkErrors: boolFlag(flags, 'no-errors', 'no-net-errors'),
         noConsoleErrors: boolFlag(flags, 'no-errors', 'no-console-errors'),
         noUiAnomalies: boolFlag(flags, 'clean-ui', 'no-ui-anomalies'),
+        downloadedFile: strFlag(flags, 'downloaded'),
+        visualBaseline: strFlag(flags, 'visual-match', 'baseline'),
+        maxDiffPercent: strFlag(flags, 'max-diff') ? Number(strFlag(flags, 'max-diff')) : undefined,
+        diffOutPath: strFlag(flags, 'diff-out'),
+        maxApiLatencyMs: strFlag(flags, 'max-api-ms') ? Number(strFlag(flags, 'max-api-ms')) : undefined,
+        maxCls: strFlag(flags, 'max-cls') ? Number(strFlag(flags, 'max-cls')) : undefined,
         note: strFlag(flags, 'note'),
       };
       const res = await client.call('assert', opts as Record<string, unknown>, sessionId);
       output(res, res.formatted);
       if (!res.passed) process.exitCode = 1;
+      break;
+    }
+
+    case 'dialog': {
+      const clear = boolFlag(flags, 'clear');
+      const action = boolFlag(flags, 'dismiss') ? 'dismiss' : 'accept';
+      const promptText = strFlag(flags, 'prompt');
+      const once = flags['once'] !== undefined ? boolFlag(flags, 'once') : true;
+      const res = await client.call(
+        'session.dialog',
+        { clear, action, promptText, once },
+        sessionId
+      );
+      output(res, `[Dialog Policy] ${JSON.stringify(res)}`);
+      break;
+    }
+
+    case 'baseline': {
+      const sub = positionals[1] ?? 'save';
+      const name = positionals[2] ?? 'default';
+      if (sub === 'save') {
+        const res = await client.call<{ name: string; filePath: string }>(
+          'visual.saveBaseline',
+          { name },
+          sessionId
+        );
+        output(res, `[Baseline Saved] "${res.name}" -> ${res.filePath}`);
+      } else if (sub === 'diff') {
+        const res = await client.call<VisualDiffResult>(
+          'visual.diffBaseline',
+          { name, outPath: strFlag(flags, 'out') },
+          sessionId
+        );
+        output(
+          res,
+          `[Visual Diff "${res.name}"] ${res.diffPercent}% changed (${res.diffPixels}/${res.totalPixels} px)${
+            res.diffImagePath ? ` -> ${res.diffImagePath}` : ''
+          }`
+        );
+      } else {
+        throw new BpError('INVALID_PARAMS', 'bp baseline expects "save <name>" or "diff <name>"');
+      }
       break;
     }
 

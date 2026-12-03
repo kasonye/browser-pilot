@@ -67,6 +67,7 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
 - **Spinner & SSE-Immune Adaptive Quiescence**: Tracks causal non-streaming `fetch/XHR` requests + transient loading spinners (`[aria-busy="true"]`, `.spinner-border`, `.ant-spin-spinning`) + two-frame `requestAnimationFrame` DOM stability (`~32ms`), never hanging on persistent `EventSource` (SSE) or `WebSocket` connections.
 - **Full-Stack Error Sniffing & Zero-Token UI Smell Scanner**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, **HTTP 200 JSON Soft-API Errors**, and automatic `< 1.5ms` frontend rendering smell detection (`undefined` / `NaN` / `[object Object]` / `Invalid Date` template leaks, broken `<img>` assets, unintended horizontal page overflow, and overlapping buttons).
 - **Dual-Engine Live Network Mocking & Fault Chaos (`bp mock`)**: Dynamically intercept routes across both Chromium CDP and Firefox WebDriver BiDi to simulate `503` outages, network aborts, latency spikes, and `--once` single-shot transient failures for automatic retry verification—plus 1-command responsive mobile, dark-mode, offline, timezone, and locale emulation (`bp emulate`).
+- **Zero-Dependency Hardware-Accelerated Visual Diff, Dialog Policy & Production `.spec.ts` Synthesis (`v0.5`)**: Compare viewport baselines pixel-by-pixel inside the browser's own C++ `<canvas>` decoder (`< 10ms`, zero native `sharp`/`canvas` deps) with red-highlighted diff PNGs, pre-arm `confirm`/`prompt` dialog branches (`accept` / `dismiss` / `promptText`), assert completed file exports (`--downloaded "*.csv"`) & Web Vitals (`--max-cls`, `--max-api-ms`), and compile verified live trajectories into runnable Playwright `.spec.ts` suites.
 
 ---
 
@@ -194,10 +195,14 @@ bp act select e8 "Urgent Priority"
 bp act upload e42 ./sample.pdf
 bp batch '[{"op":"fill","ref":"e3","value":"alice"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
 
-# Live Network Fault Chaos, Full-Stack Assertions & Reports
+# Live Network Fault Chaos, Visual Baselines, Dialogs, Full-Stack Assertions & Reports
 bp mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once
 bp unmock all
-bp assert --visible "Saved Successfully" --no-errors --clean-ui
+bp dialog --dismiss
+bp dialog --accept --prompt "Duplicate order"
+bp baseline save checkout-ui
+bp baseline diff checkout-ui --out ./reports/diff.png
+bp assert --visible "Saved Successfully" --downloaded "*.csv" --visual-match checkout-ui --max-api-ms 1500 --max-cls 0.1 --no-errors --clean-ui
 bp net --anomalies
 bp net --req <reqId>
 bp handoff --message "Complete SSO/2FA in browser, then press Enter to continue"
@@ -212,12 +217,12 @@ Instead of polluting the model context with dozens of granular tools, `bp-mcp` e
 
 | Tool | Purpose |
 | :--- | :--- |
-| `bp_session` | `open`, `attach`, `emulate` (mobile/dark/offline/timezone/locale), `list`, `tabs`, `switch_tab`, `new_tab`, `save_state`, `load_state`, `close` |
-| `bp_observe` | Full or incremental semantic snapshot (with automatic `[UI Anomalies]` detection), text search, scope filtering, Set-of-Mark (`[eN]`) screenshot |
+| `bp_session` | `open`, `attach`, `emulate`, `dialog` (`accept`/`dismiss`/`promptText`), `save_baseline`, `diff_baseline`, `list`, `tabs`, `switch_tab`, `new_tab`, `save_state`, `load_state`, `close` |
+| `bp_observe` | Full or incremental semantic snapshot (with automatic `[UI Anomalies]` & Web Vitals), text search, scope filtering, Set-of-Mark (`[eN]`) screenshot |
 | `bp_act` | Single physical action (`click`, `fill`, `select`, `upload`, `press`, `drag`, `scroll`, `goto`, `eval`) or guarded `steps[]` micro-batch |
-| `bp_assert` | Multi-dimensional UI + URL + zero HTTP/Soft-API/Console errors + `noUiAnomalies` clean-UI checkpoint verification |
+| `bp_assert` | Multi-dimensional UI + URL + `downloadedFile` + `visualBaseline` pixel diff + `maxApiLatencyMs`/`maxCls` + zero API/Console/UI-smell checkpoints |
 | `bp_telemetry` | Inspect failed/soft-error API payloads OR inject/clear live network mocks & `--once` fault chaos rules |
-| `bp_report` | Export standalone visual HTML verification report and/or Playwright `.spec.ts` regression test |
+| `bp_report` | Export standalone visual HTML verification report and/or runnable production Playwright `.spec.ts` regression test |
 
 ---
 
@@ -226,7 +231,7 @@ Instead of polluting the model context with dozens of granular tools, `bp-mcp` e
 ```bash
 npm run build       # Bundle in-page micro-kernel + daemon + CLI + MCP + MV3 extension
 npm run typecheck   # Strict TypeScript compiler check
-npm test            # Run unit tests + 16-scenario Chromium CDP & 7-scenario Firefox BiDi Torture Suites
+npm test            # Run unit tests + 18-scenario Chromium CDP & 8-scenario Firefox BiDi Torture Suites
 ```
 
 ## License

@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { CdpSession } from '../cdp/multiplexer.js';
 import type {
   ConsoleAnomaly,
+  DialogPolicy,
   NetworkAnomaly,
   NetworkRecord,
   SoftErrorRuleConfig,
@@ -48,7 +50,16 @@ export class TelemetryMonitor {
   private readonly pendingBodyInspections = new Set<Promise<void>>();
   private readonly boundSessions = new WeakSet<CdpSession>();
   private softErrorConfig: Required<SoftErrorRuleConfig>;
+  private dialogPolicy?: DialogPolicy;
   public lastDialogText?: string;
+
+  setDialogPolicy(policy?: DialogPolicy): void {
+    this.dialogPolicy = policy;
+  }
+
+  getDialogPolicy(): DialogPolicy | undefined {
+    return this.dialogPolicy;
+  }
 
   constructor(softErrorRules?: SoftErrorRuleConfig) {
     this.softErrorConfig = {
@@ -58,6 +69,40 @@ export class TelemetryMonitor {
       successFlagFields: softErrorRules?.successFlagFields ?? ['success', 'ok'],
       messageFields: softErrorRules?.messageFields ?? ['message', 'msg', 'error', 'errMsg', 'detail'],
     };
+  }
+
+  attachRootSession(rootSession: CdpSession, downloadDir?: string): void {
+    if (this.boundSessions.has(rootSession)) return;
+    this.boundSessions.add(rootSession);
+
+    rootSession.on('Browser.downloadWillBegin', (params: any) => {
+      this.downloads.push({
+        guid: params.guid,
+        suggestedFilename: params.suggestedFilename ?? 'download',
+        state: 'inProgress',
+        filePath: downloadDir ? path.join(downloadDir, params.suggestedFilename ?? '') : undefined,
+      });
+    });
+
+    rootSession.on('Browser.downloadProgress', (params: any) => {
+      const found = this.downloads.find((d) => d.guid === params.guid);
+      if (found && params.state) {
+        if (params.state === 'completed' && downloadDir && params.guid) {
+          const guidFile = path.join(downloadDir, String(params.guid));
+          const finalFile = path.join(downloadDir, found.suggestedFilename);
+          try {
+            if (fs.existsSync(guidFile)) {
+              fs.renameSync(guidFile, finalFile);
+              found.filePath = finalFile;
+            }
+          } catch {
+            // keep guidFile path if target locked
+            found.filePath = guidFile;
+          }
+        }
+        found.state = params.state;
+      }
+    });
   }
 
   attachSession(session: CdpSession, downloadDir?: string): void {
@@ -179,9 +224,18 @@ export class TelemetryMonitor {
       });
     });
 
-    // Auto-handle blocking JS alert/confirm/prompt dialogs so browser thread never deadlocks!
+    // Auto-handle blocking JS alert/confirm/prompt dialogs according to active DialogPolicy!
     session.on('Page.javascriptDialogOpening', (params: any) => {
-      const dialogMsg = `[${params.type}] ${params.message ?? ''}`;
+      const policy = this.dialogPolicy;
+      const shouldAccept = policy ? policy.action === 'accept' : true;
+      const promptValue =
+        policy?.promptText !== undefined ? policy.promptText : params.defaultPrompt;
+
+      if (policy && policy.once !== false) {
+        this.dialogPolicy = undefined;
+      }
+
+      const dialogMsg = `[${params.type}:${shouldAccept ? 'accepted' : 'dismissed'}] ${params.message ?? ''}`;
       this.lastDialogText = dialogMsg;
       this.consoleAnomalies.push({
         timestamp: Date.now(),
@@ -190,22 +244,17 @@ export class TelemetryMonitor {
       });
       session
         .send('Page.handleJavaScriptDialog', {
-          accept: true,
-          ...(params.type === 'prompt' && params.defaultPrompt !== undefined
-            ? { promptText: params.defaultPrompt }
+          accept: shouldAccept,
+          ...(params.type === 'prompt' && promptValue !== undefined
+            ? { promptText: promptValue }
             : {}),
         })
         .catch(() => {});
     });
 
-    if (downloadDir) {
-      session
-        .send('Page.setDownloadBehavior', {
-          behavior: 'allow',
-          downloadPath: path.resolve(downloadDir),
-        })
-        .catch(() => {});
-    }
+    // Note: Do NOT send deprecated Page.setDownloadBehavior here; modern Chromium uses
+    // Browser.setDownloadBehavior on rootSession, and calling Page.setDownloadBehavior cancels active downloads!
+    void downloadDir;
 
     session.on('Page.downloadWillBegin', (params: any) => {
       this.downloads.push({
@@ -415,6 +464,23 @@ export class TelemetryMonitor {
       if (rec?.anomaly) network.push(rec.anomaly);
     }
     return { network, console: [...this.consoleAnomalies] };
+  }
+
+  getSlowestApiRequest(): { url: string; method: string; durationMs: number } | undefined {
+    let slowest: { url: string; method: string; durationMs: number } | undefined;
+    for (const id of this.orderedReqIds) {
+      const rec = this.requests.get(id);
+      if (!rec || rec.isStreaming || rec.durationMs === undefined) continue;
+      const isApi =
+        rec.resourceType === 'XHR' ||
+        rec.resourceType === 'Fetch' ||
+        (rec.mimeType ?? '').includes('json');
+      if (!isApi) continue;
+      if (!slowest || rec.durationMs > slowest.durationMs) {
+        slowest = { url: rec.url, method: rec.method, durationMs: rec.durationMs };
+      }
+    }
+    return slowest;
   }
 
   clear(): void {

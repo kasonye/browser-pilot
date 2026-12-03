@@ -102,9 +102,17 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
   const baseProfileRoot = path.join(os.homedir(), '.browser-pilot', 'profiles');
   const safeRole = (options.role ?? options.sessionId ?? 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
   const userDataDir = path.join(baseProfileRoot, `firefox-${safeRole}`);
+  const downloadDir = path.join(
+    os.homedir(),
+    '.browser-pilot',
+    'downloads',
+    options.sessionId ?? options.role ?? 'default'
+  );
   fs.mkdirSync(userDataDir, { recursive: true });
+  fs.mkdirSync(downloadDir, { recursive: true });
 
   // Configure clean automation-friendly Firefox preferences enabling WebDriver BiDi (protocol = 1)
+  // plus silent auto-downloads into ~/.browser-pilot/downloads/<sessionId>
   const prefs = [
     'user_pref("remote.active-protocols", 1);',
     'user_pref("browser.shell.checkDefaultBrowser", false);',
@@ -113,6 +121,12 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
     'user_pref("dom.disable_open_during_load", false);',
     'user_pref("toolkit.startup.max_resumed_crashes", -1);',
     'user_pref("datareporting.policy.dataSubmissionEnabled", false);',
+    'user_pref("browser.download.folderList", 2);',
+    'user_pref("browser.download.useDownloadDir", true);',
+    'user_pref("browser.download.manager.showWhenStarting", false);',
+    `user_pref("browser.download.dir", ${JSON.stringify(downloadDir)});`,
+    'user_pref("pdfjs.disabled", true);',
+    'user_pref("browser.helperApps.neverAsk.saveToDisk", "application/pdf,application/octet-stream,text/csv,text/plain,application/json,application/zip,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document");',
   ];
   fs.writeFileSync(path.join(userDataDir, 'user.js'), prefs.join('\n') + '\n', 'utf8');
 

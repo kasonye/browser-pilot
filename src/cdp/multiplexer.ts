@@ -52,6 +52,7 @@ export class CdpSession extends EventEmitter {
  */
 export class CdpMultiplexer extends EventEmitter {
   private readonly transport: CdpTransport;
+  public readonly isBiDi: boolean;
   private nextId = 1;
   private readonly pending = new Map<number, PendingCommand>();
   private readonly sessions = new Map<string, CdpSession>();
@@ -62,6 +63,7 @@ export class CdpMultiplexer extends EventEmitter {
     super();
     this.setMaxListeners(100);
     this.transport = transport;
+    this.isBiDi = Boolean((transport as any).isBiDi);
     this.rootSession = new CdpSession(this, undefined);
 
     this.transport.onMessage((raw) => this.handleMessage(raw));

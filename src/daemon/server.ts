@@ -315,6 +315,17 @@ export class DaemonServer {
       case 'session.emulate':
         return this.requireSession(sid).emulate(p);
 
+      case 'session.dialog':
+        return this.requireSession(sid).setDialogPolicy(
+          p.clear ? undefined : { action: p.action ?? 'accept', promptText: p.promptText, once: p.once }
+        );
+
+      case 'visual.saveBaseline':
+        return this.requireSession(sid).saveBaseline(String(p.name ?? 'default'));
+
+      case 'visual.diffBaseline':
+        return this.requireSession(sid).diffBaseline(String(p.name ?? 'default'), p.outPath);
+
       case 'observe':
         return this.requireSession(sid).observe(p as SnapshotOptions);
 

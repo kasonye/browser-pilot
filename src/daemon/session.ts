@@ -19,12 +19,15 @@ import type {
   AssertOptions,
   AssertResult,
   BatchReceipt,
+  DialogPolicy,
   EmulationOptions,
   MockRuleInfo,
   MockRuleInput,
   NetworkRecord,
+  ResolvedTargetMeta,
   SessionAttachParams,
   SessionOpenParams,
+  VisualDiffResult,
 } from '../protocol/ipc.js';
 import type { SnapshotOptions, SnapshotResult } from '../protocol/snapshot.js';
 
@@ -57,6 +60,7 @@ export class BrowserSession {
   private activePageSession?: CdpSession;
   private readonly initializedSessions = new WeakSet<CdpSession>();
   private readonly downloadDir: string;
+  private readonly baselineDir: string;
   private readonly cleanupFn: () => Promise<void>;
   private readonly viewport?: { width: number; height: number };
   private readonly applyViewportEmulation: boolean;
@@ -81,7 +85,9 @@ export class BrowserSession {
     this.viewport = params.viewport;
     this.applyViewportEmulation = Boolean(params.applyViewportEmulation);
     this.downloadDir = path.join(os.homedir(), '.browser-pilot', 'downloads', params.id);
+    this.baselineDir = path.join(os.homedir(), '.browser-pilot', 'baselines');
     fs.mkdirSync(this.downloadDir, { recursive: true });
+    fs.mkdirSync(this.baselineDir, { recursive: true });
 
     this.perception = new PerceptionEngine();
     this.telemetry = new TelemetryMonitor(params.softErrorRules);
@@ -171,6 +177,14 @@ export class BrowserSession {
   }
 
   private async bootstrapTargets(urlFilter?: string): Promise<void> {
+    this.telemetry.attachRootSession(this.mux.rootSession, this.downloadDir);
+    await this.mux.rootSession
+      .send('Browser.setDownloadBehavior', {
+        behavior: 'allowAndName',
+        downloadPath: path.resolve(this.downloadDir),
+        eventsEnabled: true,
+      })
+      .catch(() => {});
     await this.mux.rootSession.send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
     await this.mux.rootSession
       .send('Target.setAutoAttach', {
@@ -514,6 +528,52 @@ export class BrowserSession {
       });
     }
 
+    if (options.downloadedFile) {
+      const dl = await this.waitForDownloadedFile(options.downloadedFile, 10_000);
+      checks.push({
+        name: `downloadedFile(${options.downloadedFile})`,
+        passed: Boolean(dl),
+        detail: dl
+          ? `Downloaded "${dl.fileName}" (${dl.size} bytes) at ${dl.filePath}`
+          : `No completed non-empty download matching "${options.downloadedFile}" in ${this.downloadDir}`,
+      });
+    }
+
+    if (options.visualBaseline) {
+      const maxPct = options.maxDiffPercent ?? 0.5;
+      const vdiff = await this.diffBaseline(options.visualBaseline, options.diffOutPath);
+      const ok = vdiff.diffPercent <= maxPct;
+      checks.push({
+        name: `visualBaseline(${options.visualBaseline})`,
+        passed: ok,
+        detail: `Pixel diff ${vdiff.diffPercent}% (${vdiff.diffPixels}/${vdiff.totalPixels} px, threshold <= ${maxPct}%)${
+          vdiff.diffImagePath ? ` -> ${vdiff.diffImagePath}` : ''
+        }`,
+      });
+    }
+
+    if (options.maxApiLatencyMs !== undefined) {
+      const slowest = this.telemetry.getSlowestApiRequest();
+      const ok = !slowest || slowest.durationMs <= options.maxApiLatencyMs;
+      checks.push({
+        name: `maxApiLatencyMs(${options.maxApiLatencyMs}ms)`,
+        passed: ok,
+        detail: slowest
+          ? `Slowest API: ${slowest.method} ${slowest.url} took ${slowest.durationMs}ms (limit ${options.maxApiLatencyMs}ms)`
+          : 'No API requests recorded',
+      });
+    }
+
+    if (options.maxCls !== undefined) {
+      const actualCls = snap.perfMetrics?.cls ?? 0;
+      const ok = actualCls <= options.maxCls;
+      checks.push({
+        name: `maxCls(${options.maxCls})`,
+        passed: ok,
+        detail: `Cumulative Layout Shift CLS=${actualCls} (limit <= ${options.maxCls})`,
+      });
+    }
+
     const passed = checks.length > 0 && checks.every((c) => c.passed);
     const lines = [
       `[Assert] ${passed ? 'PASS' : 'FAIL'}${options.note ? ` (${options.note})` : ''}`,
@@ -525,7 +585,27 @@ export class BrowserSession {
       checks,
       formatted: lines.join('\n'),
     };
-    this.reporter.recordAssertion(res);
+
+    let assertTarget: ResolvedTargetMeta | undefined;
+    if (options.ref) {
+      const found = snap.nodes.find((n) => n.ref === options.ref);
+      if (found) {
+        assertTarget = {
+          ref: found.ref,
+          tag: found.tag,
+          inputType: found.inputType,
+          role: found.role,
+          name: found.name,
+          domId: found.domId,
+          testId: found.testId,
+          placeholder: found.placeholder,
+          interactiveSource: found.interactiveSource,
+          ordinal: found.ordinal,
+        };
+      }
+    }
+
+    this.reporter.recordAssertion(res, options, assertTarget);
     return res;
   }
 
@@ -699,6 +779,8 @@ export class BrowserSession {
         deviceScaleFactor: vp.deviceScaleFactor ?? 1,
         mobile: Boolean(vp.mobile),
       });
+      // Reset CLS accumulator after deliberate device viewport resize so responsive reflow isn't counted as unexpected shift
+      await page.send('Runtime.evaluate', { expression: 'if (window.__bp) window.__bp.clsScore = 0;' }).catch(() => {});
     }
 
     if (opts.colorScheme) {
@@ -729,6 +811,134 @@ export class BrowserSession {
     }
 
     return opts;
+  }
+
+  setDialogPolicy(policy?: DialogPolicy): DialogPolicy | { cleared: true } {
+    this.telemetry.setDialogPolicy(policy);
+    return policy ?? { cleared: true };
+  }
+
+  async saveBaseline(name: string): Promise<{ name: string; filePath: string }> {
+    const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const filePath = path.join(this.baselineDir, `${safeName}.png`);
+    const b64 = await this.captureCleanPngBase64();
+    fs.writeFileSync(filePath, Buffer.from(b64, 'base64'));
+    return { name: safeName, filePath };
+  }
+
+  async diffBaseline(name: string, outDiffPath?: string): Promise<VisualDiffResult> {
+    const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const baselinePath = path.join(this.baselineDir, `${safeName}.png`);
+    if (!fs.existsSync(baselinePath)) {
+      throw new BpError(
+        'INVALID_PARAMS',
+        `Visual baseline "${safeName}" does not exist yet.`,
+        { suggestion: `Run "bp baseline save ${safeName}" before running diff.` }
+      );
+    }
+
+    const baselineB64 = fs.readFileSync(baselinePath).toString('base64');
+    const currentB64 = await this.captureCleanPngBase64();
+    const page = this.getActivePage();
+    await this.perception.ensureInPageRuntime(page);
+
+    const evalRes = await page.send<{
+      result?: {
+        value?: {
+          width: number;
+          height: number;
+          diffPixels: number;
+          totalPixels: number;
+          diffPercent: number;
+          boundingBox?: { x: number; y: number; width: number; height: number };
+          diffPngBase64: string;
+        };
+      };
+      exceptionDetails?: any;
+    }>('Runtime.evaluate', {
+      expression: `window.__bp.computeVisualDiff(${JSON.stringify(baselineB64)}, ${JSON.stringify(currentB64)})`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+
+    if (evalRes.exceptionDetails || !evalRes.result?.value) {
+      throw new BpError('CDP_ERROR', 'Failed to compute in-browser visual diff');
+    }
+
+    const raw = evalRes.result.value;
+    let savedDiffPath: string | undefined;
+    if (outDiffPath || raw.diffPixels > 0) {
+      const targetOut = path.resolve(
+        outDiffPath ?? path.join(this.baselineDir, `${safeName}.diff.png`)
+      );
+      fs.mkdirSync(path.dirname(targetOut), { recursive: true });
+      fs.writeFileSync(targetOut, Buffer.from(raw.diffPngBase64, 'base64'));
+      savedDiffPath = targetOut;
+    }
+
+    return {
+      name: safeName,
+      width: raw.width,
+      height: raw.height,
+      diffPixels: raw.diffPixels,
+      totalPixels: raw.totalPixels,
+      diffPercent: raw.diffPercent,
+      boundingBox: raw.boundingBox,
+      diffImagePath: savedDiffPath,
+    };
+  }
+
+  private async captureCleanPngBase64(): Promise<string> {
+    const page = this.getActivePage();
+    await this.initializeTargetSession(page);
+    await page.send('Runtime.evaluate', { expression: 'window.__bp?.setHudVisibility(false)' }).catch(() => {});
+    try {
+      const shot = await page.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      return shot.data;
+    } finally {
+      await page.send('Runtime.evaluate', { expression: 'window.__bp?.setHudVisibility(true)' }).catch(() => {});
+    }
+  }
+
+  private async waitForDownloadedFile(
+    pattern: string,
+    timeoutMs: number
+  ): Promise<{ fileName: string; filePath: string; size: number } | null> {
+    const matcher = pattern.includes('*')
+      ? new RegExp(
+          '^' +
+            pattern
+              .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+              .replace(/\*/g, '.*') +
+            '$',
+          'i'
+        )
+      : null;
+
+    const matchesName = (name: string) =>
+      matcher ? matcher.test(name) : name.toLowerCase().includes(pattern.toLowerCase());
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(this.downloadDir)) {
+        const files = fs.readdirSync(this.downloadDir);
+        for (const f of files) {
+          if (f.endsWith('.crdownload') || f.endsWith('.part') || f.endsWith('.tmp')) continue;
+          if (!matchesName(f)) continue;
+          const full = path.join(this.downloadDir, f);
+          try {
+            const st = fs.statSync(full);
+            if (st.isFile() && st.size > 0) {
+              return { fileName: f, filePath: full, size: st.size };
+            }
+          } catch {
+            // file still being moved/flushed
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return null;
   }
 
   inspectNetwork(options?: { last?: number; reqId?: string; anomaliesOnly?: boolean }): NetworkRecord[] {

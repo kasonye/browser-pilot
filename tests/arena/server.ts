@@ -129,6 +129,20 @@ const ARENA_HTML = `<!DOCTYPE html>
         <div id="smells-host"></div>
       </div>
     </section>
+
+    <!-- 10. v0.5 Dialog Policy, Export Download & Visual Diff Lab -->
+    <section class="panel">
+      <h2>10. Dialogs, CSV Download &amp; Visual Diff</h2>
+      <button id="confirm-delete-btn" class="btn">Delete With Confirm</button>
+      <button id="prompt-reason-btn" class="btn">Reject With Prompt</button>
+      <a id="download-csv-link" href="/api/export.csv" download="orders-export.csv" class="btn" style="display:inline-block;text-decoration:none;color:#0f172a;">Export Orders CSV</a>
+      <span id="dialog-result">dialog:none</span>
+      <div style="margin-top:8px;">
+        <button id="mutate-visual-btn" class="btn">Mutate Banner Style</button>
+        <button id="reset-visual-btn" class="btn">Reset Banner Style</button>
+        <div id="visual-banner" style="padding:8px;background:#e0f2fe;border-radius:4px;margin-top:6px;">Visual Status: Normal</div>
+      </div>
+    </section>
   </div>
 
   <!-- Modal Overlay -->
@@ -390,6 +404,33 @@ const ARENA_HTML = `<!DOCTYPE html>
     document.getElementById('clear-smells-btn').addEventListener('click', () => {
       document.getElementById('smells-host').innerHTML = '';
     });
+
+    // 15. Native confirm/prompt Dialogs & Visual Diff Mutation
+    document.getElementById('confirm-delete-btn').addEventListener('click', () => {
+      const ok = window.confirm('Delete record permanently?');
+      document.getElementById('dialog-result').textContent = ok ? 'CONFIRM_ACCEPTED' : 'CONFIRM_DISMISSED';
+    });
+
+    document.getElementById('prompt-reason-btn').addEventListener('click', () => {
+      const val = window.prompt('Enter rejection reason:', 'default-reason');
+      document.getElementById('dialog-result').textContent = 'PROMPT:' + String(val);
+    });
+
+    document.getElementById('mutate-visual-btn').addEventListener('click', () => {
+      const b = document.getElementById('visual-banner');
+      b.style.background = '#e11d48';
+      b.style.color = '#ffffff';
+      b.style.padding = '26px';
+      b.textContent = 'Visual Status: REGRESSED_BANNER';
+    });
+
+    document.getElementById('reset-visual-btn').addEventListener('click', () => {
+      const b = document.getElementById('visual-banner');
+      b.style.background = '#e0f2fe';
+      b.style.color = '#0f172a';
+      b.style.padding = '8px';
+      b.textContent = 'Visual Status: Normal';
+    });
   </script>
 </body>
 </html>`;
@@ -455,6 +496,15 @@ export async function startArenaServer(): Promise<ArenaServer> {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ code: 0, success: true, data: 'pong' }));
       }, 20);
+      return;
+    }
+
+    if (u === '/api/export.csv') {
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="orders-export.csv"',
+      });
+      res.end('order_id,priority,status\nORD-2026-0042,urgent,APPROVED\n');
       return;
     }
 

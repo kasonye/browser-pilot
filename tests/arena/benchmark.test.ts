@@ -422,4 +422,76 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     // Restore desktop preset
     await session.emulate({ device: 'desktop', colorScheme: 'light' });
   });
+
+  it('Scenario 17 (v0.5): Pre-armed confirm/prompt Dialog Policy, File Export Download & Perf Budget Gates', async () => {
+    const snap = await session.observe({ full: true });
+    const confirmBtn = snap.nodes.find((n) => n.name === 'Delete With Confirm')!;
+    const promptBtn = snap.nodes.find((n) => n.name === 'Reject With Prompt')!;
+    const exportLink = snap.nodes.find((n) => n.name === 'Export Orders CSV')!;
+
+    // 1. Pre-arm DISMISS on window.confirm -> verifies Cancel branch!
+    session.setDialogPolicy({ action: 'dismiss', once: true });
+    await session.act({ op: 'click', ref: confirmBtn.ref });
+    expect((await session.assert({ visibleText: 'CONFIRM_DISMISSED' })).passed).toBe(true);
+
+    // 2. Pre-arm ACCEPT with custom promptText on window.prompt!
+    session.setDialogPolicy({ action: 'accept', promptText: 'Duplicate Invoice #99', once: true });
+    await session.act({ op: 'click', ref: promptBtn.ref });
+    expect((await session.assert({ visibleText: 'PROMPT:Duplicate Invoice #99' })).passed).toBe(true);
+
+    // 3. Trigger CSV export download and verify non-empty file completion + perf budget gates!
+    await session.act({ op: 'click', ref: exportLink.ref, expectEffect: false });
+    const dlAssert = await session.assert({
+      downloadedFile: 'orders-*.csv',
+      maxApiLatencyMs: 3000,
+      maxCls: 0.9,
+    });
+    if (!dlAssert.passed) {
+      console.error('Scenario 17 dlAssert failed:\n' + dlAssert.formatted);
+    }
+    expect(dlAssert.passed).toBe(true);
+  }, 15_000);
+
+  it('Scenario 18 (v0.5): Zero-Dependency In-Browser Visual Baseline Diff & Production Playwright Spec Compiler', async () => {
+    const snap = await session.observe({ full: true });
+    const mutateBtn = snap.nodes.find((n) => n.name === 'Mutate Banner Style')!;
+    const resetBtn = snap.nodes.find((n) => n.name === 'Reset Banner Style')!;
+
+    // Scroll Panel 10 into viewport first so #visual-banner is visible in viewport screenshot
+    await session.act({ op: 'hover', ref: mutateBtn.ref, expectEffect: false });
+
+    // Save lossless PNG visual baseline
+    const baseName = `arena-v05-${Date.now()}`;
+    await session.saveBaseline(baseName);
+
+    // Unchanged UI should match baseline cleanly (<= 0.5% diff)
+    const matchAssert = await session.assert({ visualBaseline: baseName, maxDiffPercent: 0.5 });
+    expect(matchAssert.passed).toBe(true);
+
+    // Mutate banner style -> visual diff must detect pixel regression and generate highlighted PNG!
+    await session.act({ op: 'click', ref: mutateBtn.ref });
+    const diffPngPath = path.join(tempDir, 'visual-regression-diff.png');
+    const regressedDiff = await session.diffBaseline(baseName, diffPngPath);
+    expect(regressedDiff.diffPixels).toBeGreaterThan(200);
+    expect(regressedDiff.diffPercent).toBeGreaterThan(0.05);
+    expect(regressedDiff.boundingBox).toBeDefined();
+    expect(fs.existsSync(diffPngPath)).toBe(true);
+
+    const failVisualAssert = await session.assert({ visualBaseline: baseName, maxDiffPercent: 0.01 });
+    expect(failVisualAssert.passed).toBe(false);
+
+    // Reset banner style
+    await session.act({ op: 'click', ref: resetBtn.ref });
+
+    // Verify upgraded Playwright .spec.ts compiler output (zero c.detail bug, rich locators, select & portal support!)
+    const specFile = path.join(tempDir, 'verified-v05.spec.ts');
+    session.exportReport({ specPath: specFile });
+    const specCode = fs.readFileSync(specFile, 'utf8');
+
+    expect(specCode).toContain(`await page.goto(`);
+    expect(specCode).toContain(`selectOption({ label: "Urgent Priority" })`);
+    expect(specCode).toContain(`page.getByRole("option", { name: "Cybersecurity" }).click()`);
+    expect(specCode).toContain(`expect(page.getByText("APPROVED_VIA_FIBER").first()).toBeVisible()`);
+    expect(specCode).not.toContain(`Found visible text matching`);
+  });
 });

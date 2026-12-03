@@ -137,6 +137,7 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
     '--edge-skip-compat-layer-relaunch',
     '--do-not-de-elevate',
     '--password-store=basic',
+    '--safebrowsing-disable-download-protection',
   ];
 
   if (options.headless) {

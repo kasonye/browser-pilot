@@ -75,6 +75,7 @@ export function deserializeBiDiValue(rv: any): any {
  * stack to drive modern Firefox (v129–150+) natively over WebSocket with ZERO geckodriver dependency!
  */
 export class FirefoxBiDiBridgeTransport implements CdpTransport {
+  public readonly isBiDi = true;
   private readonly ws: WebSocket;
   private messageCallback?: (message: string) => void;
   private closeCallback?: (err?: Error) => void;
@@ -145,6 +146,9 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
       capabilities: {
         alwaysMatch: {
           acceptInsecureCerts: true,
+          unhandledPromptBehavior: {
+            default: 'ignore',
+          },
         },
       },
     });

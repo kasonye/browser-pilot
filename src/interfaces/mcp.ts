@@ -11,7 +11,7 @@ const TOOLS_DEFINITION = [
   {
     name: 'bp_session',
     description:
-      'Manage persistent live browser sessions: open managed Chrome/Edge/Firefox, attach to running Chrome 144+ or Extension, emulate device/dark-mode/offline/timezone/locale, switch tabs, or save/load auth state.',
+      'Manage persistent live browser sessions: open Chrome/Edge/Firefox, attach to running browser, emulate device/theme/timezone, pre-arm JS dialog policy (confirm/prompt), save/diff visual baselines, or manage tabs & auth state.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -21,6 +21,9 @@ const TOOLS_DEFINITION = [
             'open',
             'attach',
             'emulate',
+            'dialog',
+            'save_baseline',
+            'diff_baseline',
             'list',
             'tabs',
             'switch_tab',
@@ -48,6 +51,10 @@ const TOOLS_DEFINITION = [
         offline: { type: 'boolean', description: 'Toggle offline network disconnection' },
         timezoneId: { type: 'string', description: 'IANA timezone ID (e.g. "Asia/Tokyo", "America/New_York")' },
         locale: { type: 'string', description: 'BCP-47 locale override (e.g. "ja-JP", "en-US")' },
+        dialogAction: { type: 'string', enum: ['accept', 'dismiss'], description: 'Policy for next alert/confirm/prompt' },
+        promptText: { type: 'string', description: 'Text input for window.prompt() dialog' },
+        baselineName: { type: 'string', description: 'Visual baseline name for save_baseline / diff_baseline' },
+        diffOutPath: { type: 'string', description: 'Optional output PNG path for highlighted visual diff' },
       },
       required: ['action'],
     },
@@ -117,7 +124,7 @@ const TOOLS_DEFINITION = [
   {
     name: 'bp_assert',
     description:
-      'Verify UI visibility, element value/state, URL, zero HTTP/Soft-API/Console errors, and zero UI rendering smells (undefined/[object Object] text, broken images, horizontal overflow, overlapping buttons).',
+      'Verify UI visibility, element value/state, URL, completed file downloads, pixel-level visual baseline match, Web Vitals/API latency budgets, zero HTTP/Soft-API/Console errors, and zero UI rendering smells.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -131,6 +138,12 @@ const TOOLS_DEFINITION = [
         noNetworkErrors: { type: 'boolean' },
         noConsoleErrors: { type: 'boolean' },
         noUiAnomalies: { type: 'boolean', description: 'Assert zero frontend UI smells / rendering anomalies' },
+        downloadedFile: { type: 'string', description: 'Verify a non-empty file matching pattern finished downloading (e.g. "*.csv")' },
+        visualBaseline: { type: 'string', description: 'Compare viewport against saved baseline name' },
+        maxDiffPercent: { type: 'number', description: 'Max allowed visual pixel diff percentage (default 0.5)' },
+        diffOutPath: { type: 'string', description: 'Optional file path to save red-highlighted visual diff PNG' },
+        maxApiLatencyMs: { type: 'number', description: 'Fail if slowest API call exceeded this duration in ms' },
+        maxCls: { type: 'number', description: 'Fail if Cumulative Layout Shift (CLS) exceeded threshold (e.g. 0.1)' },
         note: { type: 'string' },
       },
     },
@@ -258,6 +271,34 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
           );
           return { text: `Applied environment emulation: ${JSON.stringify(applied)}` };
         }
+        case 'dialog': {
+          const pol = await client.call(
+            'session.dialog',
+            {
+              action: args.dialogAction ?? 'accept',
+              promptText: args.promptText,
+              once: true,
+            },
+            sid
+          );
+          return { text: `Pre-armed dialog policy: ${JSON.stringify(pol)}` };
+        }
+        case 'save_baseline': {
+          const saved = await client.call(
+            'visual.saveBaseline',
+            { name: args.baselineName ?? 'default' },
+            sid
+          );
+          return { text: `Saved visual baseline "${saved.name}" to ${saved.filePath}` };
+        }
+        case 'diff_baseline': {
+          const diff = await client.call(
+            'visual.diffBaseline',
+            { name: args.baselineName ?? 'default', outPath: args.diffOutPath },
+            sid
+          );
+          return { text: JSON.stringify(diff, null, 2) };
+        }
         case 'close': {
           const res = await client.call('session.close', {}, sid);
           return { text: `Closed session(s): ${res.closed.join(', ')}` };
@@ -361,7 +402,7 @@ async function handleJsonRpcMessage(msg: any): Promise<void> {
           result: {
             protocolVersion: clientProto,
             capabilities: { tools: {} },
-            serverInfo: { name: 'browser-pilot', version: '0.4.0' },
+            serverInfo: { name: 'browser-pilot', version: '0.5.0' },
           },
         });
         return;

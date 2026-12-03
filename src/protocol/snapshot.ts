@@ -47,6 +47,9 @@ export interface SemanticNode {
   backendNodeId: number;
   tag: string;
   inputType?: string;
+  domId?: string;
+  testId?: string;
+  ordinal?: number;
   role: string;
   name: string;
   value?: string;
@@ -102,6 +105,12 @@ export interface UiAnomaly {
   ref?: string;
 }
 
+export interface PerfMetrics {
+  cls: number;
+  longTaskCount: number;
+  maxLongTaskMs: number;
+}
+
 export interface SnapshotResult {
   mode: 'full' | 'delta';
   url: string;
@@ -116,6 +125,7 @@ export interface SnapshotResult {
   focusedRef?: string;
   nodes: SemanticNode[];
   uiAnomalies?: UiAnomaly[];
+  perfMetrics?: PerfMetrics;
   delta?: SnapshotDelta;
   somImagePath?: string;
   formatted: string;

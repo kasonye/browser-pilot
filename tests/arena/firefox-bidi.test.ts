@@ -187,5 +187,37 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
       value: `({ w: window.innerWidth, tz: Intl.DateTimeFormat().resolvedOptions().timeZone })`,
     });
     expect(tzEval.evalResult).toEqual({ w: 390, tz: 'Asia/Tokyo' });
+    await session.emulate({ device: 'desktop' });
   });
+
+  it('FX-8 (v0.5): Pre-armed confirm/prompt Dialog Policy, Auto-Download CSV & In-Browser Visual Diff in Firefox', async () => {
+    const snap = await session.observe({ full: true });
+    const confirmBtn = snap.nodes.find((n) => n.name === 'Delete With Confirm')!;
+    const promptBtn = snap.nodes.find((n) => n.name === 'Reject With Prompt')!;
+    const exportLink = snap.nodes.find((n) => n.name === 'Export Orders CSV')!;
+    const mutateBtn = snap.nodes.find((n) => n.name === 'Mutate Banner Style')!;
+
+    // 1. Pre-arm DISMISS on confirm + custom promptText on prompt in Gecko BiDi
+    session.setDialogPolicy({ action: 'dismiss', once: true });
+    await session.act({ op: 'click', ref: confirmBtn.ref });
+    expect((await session.assert({ visibleText: 'CONFIRM_DISMISSED' })).passed).toBe(true);
+
+    session.setDialogPolicy({ action: 'accept', promptText: 'Firefox QA Reject', once: true });
+    await session.act({ op: 'click', ref: promptBtn.ref });
+    expect((await session.assert({ visibleText: 'PROMPT:Firefox QA Reject' })).passed).toBe(true);
+
+    // 2. Auto-download CSV verification in Firefox
+    await session.act({ op: 'click', ref: exportLink.ref, expectEffect: false });
+    expect((await session.assert({ downloadedFile: 'orders-*.csv' })).passed).toBe(true);
+
+    // 3. In-browser <canvas> Visual Baseline Diff in Gecko
+    await session.act({ op: 'hover', ref: mutateBtn.ref, expectEffect: false });
+    const fxBase = `fx-base-${Date.now()}`;
+    await session.saveBaseline(fxBase);
+    expect((await session.assert({ visualBaseline: fxBase, maxDiffPercent: 0.5 })).passed).toBe(true);
+
+    await session.act({ op: 'click', ref: mutateBtn.ref });
+    const fxDiff = await session.diffBaseline(fxBase, path.join(tempDir, 'fx-diff.png'));
+    expect(fxDiff.diffPixels).toBeGreaterThan(100);
+  }, 15_000);
 });

@@ -9,6 +9,7 @@ import type {
   ActionReceipt,
   CausalSignal,
   CausalVerification,
+  ResolvedTargetMeta,
   TelemetryDelta,
 } from '../protocol/ipc.js';
 
@@ -73,6 +74,27 @@ export class ActionActuator {
     let evalResult: unknown;
     let scrolledDuringAct = false;
     let valueMutatedDirectly = false;
+    let resolvedTarget: ResolvedTargetMeta | undefined;
+    let resolvedDestTarget: ResolvedTargetMeta | undefined;
+
+    const toTargetMeta = (b: InternalNodeBinding): ResolvedTargetMeta => ({
+      ref: b.ref,
+      tag: b.node.tag,
+      inputType: b.node.inputType,
+      role: b.node.role,
+      name: b.node.name,
+      domId: b.node.domId,
+      testId: b.node.testId,
+      placeholder: b.node.placeholder,
+      interactiveSource: b.node.interactiveSource,
+      ordinal: b.node.ordinal,
+    });
+
+    const resolvePrimary = async (ref: string): Promise<InternalNodeBinding> => {
+      const b = await this.resolveOrHealBinding(pageSession, ref);
+      resolvedTarget = toTargetMeta(b);
+      return b;
+    };
 
     const performRawAction = async (): Promise<void> => {
       switch (cmd.op) {
@@ -126,7 +148,7 @@ export class ActionActuator {
         case 'press': {
           const keyName = cmd.value ?? 'Enter';
           if (cmd.ref) {
-            const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
+            const binding = await resolvePrimary(cmd.ref);
             const targetSession = this.resolveTargetSession(pageSession, binding);
             await targetSession.send('Runtime.evaluate', {
               expression: `window.__bp.getElementById(${binding.bpId})?.focus()`,
@@ -138,7 +160,7 @@ export class ActionActuator {
         case 'type': {
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', 'type requires text in value');
           if (cmd.ref) {
-            const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
+            const binding = await resolvePrimary(cmd.ref);
             await this.clickTarget(pageSession, binding, 'left', 1, `type "${cmd.value.slice(0, 24)}"`);
           }
           await pageSession.send('Input.insertText', { text: cmd.value });
@@ -151,7 +173,7 @@ export class ActionActuator {
         case 'select': {
           if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', `${cmd.op} requires value`);
-          const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
+          const binding = await resolvePrimary(cmd.ref);
           this.ensureNotDisabled(binding);
           const targetSession = this.resolveTargetSession(pageSession, binding);
 
@@ -202,7 +224,7 @@ export class ActionActuator {
         case 'check':
         case 'uncheck': {
           if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
-          const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
+          const binding = await resolvePrimary(cmd.ref);
           this.ensureNotDisabled(binding);
           const wantChecked = cmd.op === 'check';
           if (binding.node.states.checked !== wantChecked) {
@@ -218,7 +240,7 @@ export class ActionActuator {
         case 'rightclick':
         case 'hover': {
           if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
-          const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
+          const binding = await resolvePrimary(cmd.ref);
           if (cmd.op !== 'hover') this.ensureNotDisabled(binding);
 
           if (cmd.op === 'hover') {
@@ -254,7 +276,7 @@ export class ActionActuator {
           }
           await this.performFileUpload(
             pageSession,
-            await this.resolveOrHealBinding(pageSession, cmd.ref),
+            await resolvePrimary(cmd.ref),
             rawFiles
           );
           valueMutatedDirectly = true;
@@ -266,7 +288,7 @@ export class ActionActuator {
           let x = 600;
           let y = 450;
           if (cmd.ref) {
-            const binding = await this.resolveOrHealBinding(pageSession, cmd.ref);
+            const binding = await resolvePrimary(cmd.ref);
             x = Math.max(10, binding.node.box.x + binding.node.box.width / 2);
             y = Math.max(10, binding.node.box.y + binding.node.box.height / 2);
           }
@@ -289,14 +311,11 @@ export class ActionActuator {
           if (!cmd.ref || !cmd.targetRef) {
             throw new BpError('INVALID_PARAMS', 'drag requires both ref (source) and targetRef (destination)');
           }
-          const srcPt = await this.prepareClickCoordinates(
-            pageSession,
-            await this.resolveOrHealBinding(pageSession, cmd.ref)
-          );
-          const dstPt = await this.prepareClickCoordinates(
-            pageSession,
-            await this.resolveOrHealBinding(pageSession, cmd.targetRef)
-          );
+          const srcBinding = await resolvePrimary(cmd.ref);
+          const dstBinding = await this.resolveOrHealBinding(pageSession, cmd.targetRef);
+          resolvedDestTarget = toTargetMeta(dstBinding);
+          const srcPt = await this.prepareClickCoordinates(pageSession, srcBinding);
+          const dstPt = await this.prepareClickCoordinates(pageSession, dstBinding);
           await pageSession.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: srcPt.x, y: srcPt.y });
           await pageSession.send('Input.dispatchMouseEvent', {
             type: 'mousePressed',
@@ -420,6 +439,8 @@ export class ActionActuator {
       ok: verified && status === 'OK',
       status,
       action: cmd,
+      ...(resolvedTarget ? { resolvedTarget } : {}),
+      ...(resolvedDestTarget ? { resolvedDestTarget } : {}),
       durationMs,
       ...(evalResult !== undefined ? { evalResult } : {}),
       causal,
