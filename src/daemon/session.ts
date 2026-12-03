@@ -15,6 +15,7 @@ import { PerceptionEngine } from '../perception/fusion.js';
 import { BpError } from '../protocol/errors.js';
 import type {
   ActionCommand,
+  ActionPace,
   ActionReceipt,
   AssertOptions,
   AssertResult,
@@ -75,6 +76,7 @@ export class BrowserSession {
     viewport?: { width: number; height: number };
     applyViewportEmulation?: boolean;
     enableLiveHud?: boolean;
+    pace?: ActionPace;
     softErrorRules?: SessionOpenParams['softErrorRules'];
   }) {
     this.id = params.id;
@@ -96,7 +98,8 @@ export class BrowserSession {
       this.mux,
       this.perception,
       this.telemetry,
-      params.enableLiveHud ?? true
+      params.enableLiveHud ?? true,
+      params.pace
     );
     this.batchRunner = new GuardedBatchRunner(this.mux, this.perception, this.actuator);
     this.reporter = new TrajectoryReporter();
@@ -144,6 +147,7 @@ export class BrowserSession {
       // Never distort native responsive window dimensions or trigger InspectorOverlay in normal headed mode!
       applyViewportEmulation: isHeadless || explicitViewport,
       enableLiveHud: !isHeadless,
+      pace: params.pace,
       softErrorRules: params.softErrorRules,
     });
 
@@ -169,6 +173,7 @@ export class BrowserSession {
       role: 'attached',
       mux: attached.mux,
       cleanupFn: attached.detach,
+      pace: params.pace,
       softErrorRules: params.softErrorRules,
     });
 
@@ -810,6 +815,10 @@ export class BrowserSession {
       });
     }
 
+    if (opts.pace) {
+      this.actuator.setPace(opts.pace);
+    }
+
     return opts;
   }
 
@@ -920,6 +929,19 @@ export class BrowserSession {
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      for (const d of this.telemetry.getCompletedDownloads()) {
+        if (matchesName(d.suggestedFilename) && d.filePath && fs.existsSync(d.filePath)) {
+          try {
+            const st = fs.statSync(d.filePath);
+            if (st.isFile() && st.size > 0) {
+              return { fileName: d.suggestedFilename, filePath: d.filePath, size: st.size };
+            }
+          } catch {
+            // ignore transient stat race
+          }
+        }
+      }
+
       if (fs.existsSync(this.downloadDir)) {
         const files = fs.readdirSync(this.downloadDir);
         for (const f of files) {

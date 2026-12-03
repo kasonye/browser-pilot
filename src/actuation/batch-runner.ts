@@ -92,6 +92,11 @@ export class GuardedBatchRunner {
             break;
           }
         }
+        // Natural inter-field human eye-scan pause when running in humanized headed mode
+        const interStepMs = this.actuator.getBatchInterStepDelayMs();
+        if (interStepMs > 0) {
+          await new Promise((r) => setTimeout(r, interStepMs));
+        }
       }
 
       try {

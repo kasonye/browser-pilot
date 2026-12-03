@@ -1171,6 +1171,166 @@ class BrowserPilotInPageRuntime {
   }
 
   /**
+   * Human-like progressive character streaming for headed mode:
+   * Streams characters at natural human typing cadence with live caret progression,
+   * preserving React _valueTracker sync & firing 'change' once upon completion.
+   */
+  public async syncValueHumanized(
+    bpId: number,
+    value: string,
+    charDelayMs = 28
+  ): Promise<{
+    ok: boolean;
+    previousValue?: string;
+    currentValue?: string;
+    needsPortalSelect?: boolean;
+    needsKeystrokeFallback?: boolean;
+    reason?: string;
+  }> {
+    if (charDelayMs <= 0 || value.length === 0) {
+      return this.syncValue(bpId, value);
+    }
+
+    let el = this.getElementById(bpId);
+    if (!el) return { ok: false, reason: 'Target element detached from DOM' };
+
+    if (el instanceof HTMLLabelElement && el.control) {
+      el = el.control;
+    } else if (
+      !(el instanceof HTMLInputElement) &&
+      !(el instanceof HTMLTextAreaElement) &&
+      !(el instanceof HTMLSelectElement) &&
+      !(el as HTMLElement).isContentEditable
+    ) {
+      const nestedInput = el.querySelector('input:not([type="hidden"]), textarea, select');
+      if (nestedInput) el = nestedInput;
+    }
+
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const atomicTypes = new Set(['date', 'datetime-local', 'month', 'time', 'week', 'color', 'range', 'file']);
+
+    // Delegate non-streamable controls (select, custom combobox, TinyMCE/Quill, date/color inputs) to atomic syncValue
+    const winAny = window as any;
+    const isRichApi =
+      (el.id && winAny.tinymce?.get?.(el.id)) ||
+      (el as any).__quill ||
+      el.closest?.('.ql-container');
+
+    if (
+      isRichApi ||
+      el instanceof HTMLSelectElement ||
+      (el instanceof HTMLInputElement && atomicTypes.has((el.type || 'text').toLowerCase()))
+    ) {
+      return this.syncValue(bpId, value);
+    }
+
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      el.focus();
+      const initialPreviousValue = el.value;
+      const proto =
+        el instanceof HTMLTextAreaElement
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      const tracker = (el as any)._valueTracker;
+
+      if (initialPreviousValue.length > 0 && initialPreviousValue !== value) {
+        try {
+          el.setSelectionRange(0, initialPreviousValue.length);
+        } catch {
+          // number/email inputs may not support setSelectionRange
+        }
+        await sleep(Math.min(75, charDelayMs * 2));
+      }
+
+      const maxVisualTicks = 18;
+      const chunkSize = Math.max(1, Math.ceil(value.length / maxVisualTicks));
+
+      for (let pos = chunkSize; ; pos = Math.min(value.length, pos + chunkSize)) {
+        const partial = value.slice(0, pos);
+        const addedChunk = partial.slice(Math.max(0, pos - chunkSize));
+        const prevStepVal = el.value;
+
+        if (nativeSetter) {
+          nativeSetter.call(el, partial);
+        } else {
+          el.value = partial;
+        }
+        if (tracker && typeof tracker.setValue === 'function') {
+          tracker.setValue(prevStepVal);
+        }
+        try {
+          el.setSelectionRange(partial.length, partial.length);
+        } catch {
+          // ignore on input[type="number"|"email"]
+        }
+
+        el.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            data: addedChunk,
+            inputType: 'insertText',
+          })
+        );
+        el.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            data: addedChunk,
+            inputType: 'insertText',
+          })
+        );
+
+        // Immediately bail out to physical keystroke stream on slice #1 if masked input rejected direct value!
+        if (pos === chunkSize && partial.length > 0 && el.value !== partial) {
+          return {
+            ok: false,
+            previousValue: initialPreviousValue,
+            currentValue: el.value,
+            needsKeystrokeFallback: true,
+            reason: `Masked input rejected direct value "${partial}"`,
+          };
+        }
+
+        if (pos >= value.length) break;
+        const jitter = Math.round((Math.random() - 0.5) * Math.min(12, charDelayMs * 0.4));
+        await sleep(Math.max(12, charDelayMs + jitter));
+      }
+
+      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      return { ok: true, previousValue: initialPreviousValue, currentValue: el.value };
+    }
+
+    if ((el as HTMLElement).isContentEditable) {
+      const htmlEl = el as HTMLElement;
+      htmlEl.focus();
+      const initialPreviousValue = htmlEl.innerText;
+      const maxVisualTicks = 18;
+      const chunkSize = Math.max(1, Math.ceil(value.length / maxVisualTicks));
+
+      for (let pos = chunkSize; ; pos = Math.min(value.length, pos + chunkSize)) {
+        const partial = value.slice(0, pos);
+        htmlEl.innerText = partial;
+        htmlEl.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            data: partial,
+            inputType: 'insertText',
+          })
+        );
+        if (pos >= value.length) break;
+        await sleep(charDelayMs);
+      }
+      htmlEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true, previousValue: initialPreviousValue, currentValue: htmlEl.innerText };
+    }
+
+    return this.syncValue(bpId, value);
+  }
+
+  /**
    * Synthesizes real File objects + DataTransfer drop events for custom React/Vue dropzones.
    */
   public dispatchFileDrop(
@@ -1351,13 +1511,16 @@ class BrowserPilotInPageRuntime {
   private hudFadeTimer?: number;
 
   /**
-   * Renders non-intrusive Live Action Laser Cursor, Click Ripple & Bottom-Right Step HUD in headed mode.
+   * Renders a natural OS-style Pointer Mouse Cursor SVG, gentle blue click wave,
+   * soft focus ring, and unobtrusive bottom-right step pill in headed mode.
    */
   public showActionHud(
     x: number,
     y: number,
     stepLabel: string,
-    targetBox?: { x: number; y: number; width: number; height: number }
+    targetBox?: { x: number; y: number; width: number; height: number },
+    phase: 'move' | 'click' | 'type' = 'click',
+    glideMs = 210
   ): void {
     let root = document.getElementById(HUD_ROOT_ID);
     if (!root) {
@@ -1368,8 +1531,8 @@ class BrowserPilotInPageRuntime {
       const styleTag = document.createElement('style');
       styleTag.textContent = `
         @keyframes __bp_ripple_anim {
-          0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.95; }
-          100% { transform: translate(-50%, -50%) scale(2.5); opacity: 0; }
+          0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.85; }
+          100% { transform: translate(-50%, -50%) scale(2.2); opacity: 0; }
         }
       `;
       root.appendChild(styleTag);
@@ -1377,13 +1540,26 @@ class BrowserPilotInPageRuntime {
       const cursor = document.createElement('div');
       cursor.id = '__bp_hud_cursor__';
       cursor.style.cssText =
-        'position:fixed;left:0;top:0;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:#ef4444;border:2px solid #fff;box-shadow:0 0 8px rgba(239,68,68,0.85);transition:transform 110ms cubic-bezier(0.22,1,0.36,1);z-index:3;';
+        'position:fixed;left:0;top:0;width:26px;height:26px;margin:-2px 0 0 -2px;will-change:transform;z-index:5;';
+
+      const cursorInner = document.createElement('div');
+      cursorInner.id = '__bp_hud_cursor_inner__';
+      cursorInner.style.cssText =
+        'width:26px;height:26px;transform-origin:2px 2px;transition:transform 90ms ease-out;';
+      cursorInner.innerHTML = `<svg width="26" height="26" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg" style="filter:drop-shadow(0 2px 4px rgba(15,23,42,0.34));"><path d="M2.4 2.1L9.6 21.8C9.95 22.7 11.2 22.75 11.62 21.88L14.55 15.85L20.68 13.02C21.55 12.62 21.52 11.37 20.63 11.01L2.4 2.1Z" fill="#1e293b" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/></svg>`;
+      cursor.appendChild(cursorInner);
       root.appendChild(cursor);
+
+      const focusRing = document.createElement('div');
+      focusRing.id = '__bp_hud_focus_ring__';
+      focusRing.style.cssText =
+        'position:fixed;display:none;border:2px solid rgba(59,130,246,0.72);border-radius:5px;background:rgba(59,130,246,0.05);box-shadow:0 0 0 3px rgba(59,130,246,0.14);transition:all 160ms cubic-bezier(0.22,1,0.36,1);z-index:2;';
+      root.appendChild(focusRing);
 
       const pill = document.createElement('div');
       pill.id = '__bp_hud_pill__';
       pill.style.cssText =
-        'position:fixed;right:14px;bottom:14px;padding:5px 11px;border-radius:999px;background:rgba(15,23,42,0.86);color:#f8fafc;font-size:12px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.28);backdrop-filter:blur(4px);transition:opacity 200ms ease;z-index:4;';
+        'position:fixed;right:14px;bottom:14px;padding:5px 12px;border-radius:999px;background:rgba(15,23,42,0.82);color:#f8fafc;font-size:12px;font-weight:500;letter-spacing:0.1px;box-shadow:0 4px 12px rgba(0,0,0,0.22);backdrop-filter:blur(6px);transition:opacity 240ms ease;z-index:4;';
       root.appendChild(pill);
 
       (document.body ?? document.documentElement)?.appendChild(root);
@@ -1393,35 +1569,53 @@ class BrowserPilotInPageRuntime {
     root.style.opacity = '1';
 
     const cursor = document.getElementById('__bp_hud_cursor__');
+    const cursorInner = document.getElementById('__bp_hud_cursor_inner__');
     if (cursor && x > 0 && y > 0) {
+      cursor.style.transition = `transform ${Math.max(40, glideMs)}ms cubic-bezier(0.22, 1, 0.36, 1)`;
       cursor.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
 
-      const ripple = document.createElement('div');
-      ripple.style.cssText = `position:fixed;left:${Math.round(x)}px;top:${Math.round(y)}px;width:24px;height:24px;border-radius:50%;border:2px solid #ef4444;animation:__bp_ripple_anim 420ms ease-out forwards;`;
-      root.appendChild(ripple);
-      setTimeout(() => ripple.remove(), 440);
+      if (phase === 'click') {
+        if (cursorInner) {
+          cursorInner.style.transform = 'scale(0.84)';
+          setTimeout(() => {
+            cursorInner.style.transform = 'scale(1)';
+          }, 95);
+        }
+        const ripple = document.createElement('div');
+        ripple.style.cssText = `position:fixed;left:${Math.round(x)}px;top:${Math.round(y)}px;width:22px;height:22px;border-radius:50%;border:2px solid rgba(37,99,235,0.72);background:rgba(59,130,246,0.14);animation:__bp_ripple_anim 380ms ease-out forwards;z-index:3;`;
+        root.appendChild(ripple);
+        setTimeout(() => ripple.remove(), 400);
+      }
     }
 
-    if (targetBox && targetBox.width > 0 && targetBox.height > 0) {
-      const hl = document.createElement('div');
-      hl.style.cssText = `position:fixed;left:${targetBox.x}px;top:${targetBox.y}px;width:${targetBox.width}px;height:${targetBox.height}px;border:2px solid rgba(16,185,129,0.9);border-radius:4px;background:rgba(16,185,129,0.08);transition:opacity 300ms ease;`;
-      root.appendChild(hl);
-      setTimeout(() => {
-        hl.style.opacity = '0';
-        setTimeout(() => hl.remove(), 300);
-      }, 240);
+    const focusRing = document.getElementById('__bp_hud_focus_ring__');
+    if (focusRing) {
+      if (targetBox && targetBox.width > 0 && targetBox.height > 0) {
+        focusRing.style.display = 'block';
+        focusRing.style.opacity = '1';
+        focusRing.style.left = `${targetBox.x - 2}px`;
+        focusRing.style.top = `${targetBox.y - 2}px`;
+        focusRing.style.width = `${targetBox.width + 4}px`;
+        focusRing.style.height = `${targetBox.height + 4}px`;
+        focusRing.style.borderColor =
+          phase === 'type' ? 'rgba(37,99,235,0.85)' : 'rgba(59,130,246,0.65)';
+      } else if (phase !== 'move') {
+        focusRing.style.opacity = '0';
+      }
     }
 
     const pill = document.getElementById('__bp_hud_pill__');
-    if (pill) {
+    if (pill && stepLabel) {
       pill.textContent = `Browser-Pilot · ${stepLabel}`;
     }
 
     if (this.hudFadeTimer) clearTimeout(this.hudFadeTimer);
     this.hudFadeTimer = window.setTimeout(() => {
       const r = document.getElementById(HUD_ROOT_ID);
-      if (r) r.style.opacity = '0.25';
-    }, 1800);
+      if (r) r.style.opacity = '0.32';
+      const fr = document.getElementById('__bp_hud_focus_ring__');
+      if (fr) fr.style.opacity = '0';
+    }, 2200);
   }
 
   public setHudVisibility(visible: boolean): void {

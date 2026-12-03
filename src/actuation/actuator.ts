@@ -6,6 +6,7 @@ import type { InternalNodeBinding, PerceptionEngine } from '../perception/fusion
 import { BpError } from '../protocol/errors.js';
 import type {
   ActionCommand,
+  ActionPace,
   ActionReceipt,
   CausalSignal,
   CausalVerification,
@@ -53,16 +54,77 @@ const MIME_BY_EXT: Record<string, string> = {
   '.zip': 'application/zip',
 };
 
+export interface PaceTimings {
+  glideMs: number;
+  preClickPauseMs: number;
+  pressHoldMs: number;
+  charDelayMs: number;
+  postSelectPauseMs: number;
+  batchInterStepMs: number;
+}
+
+const PACE_PROFILES: Record<ActionPace, PaceTimings> = {
+  fast: {
+    glideMs: 0,
+    preClickPauseMs: 0,
+    pressHoldMs: 0,
+    charDelayMs: 0,
+    postSelectPauseMs: 0,
+    batchInterStepMs: 0,
+  },
+  human: {
+    glideMs: 210,
+    preClickPauseMs: 55,
+    pressHoldMs: 42,
+    charDelayMs: 28,
+    postSelectPauseMs: 120,
+    batchInterStepMs: 140,
+  },
+  slow: {
+    glideMs: 340,
+    preClickPauseMs: 110,
+    pressHoldMs: 65,
+    charDelayMs: 50,
+    postSelectPauseMs: 210,
+    batchInterStepMs: 250,
+  },
+};
+
+const sleepMs = (ms: number): Promise<void> =>
+  ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
+
 /**
- * Framework-Safe Physical Actuator + Adaptive Quiescence + Post-Action Causal Verifier.
+ * Framework-Safe Physical Actuator + Human-Like Motion Choreography
+ * + Adaptive Quiescence + Post-Action Causal Verifier.
  */
 export class ActionActuator {
+  private pace: ActionPace;
+
   constructor(
     private readonly mux: CdpMultiplexer,
     private readonly perception: PerceptionEngine,
     private readonly telemetry: TelemetryMonitor,
-    private readonly enableLiveHud = false
-  ) {}
+    private readonly enableLiveHud = false,
+    initialPace?: ActionPace
+  ) {
+    this.pace = initialPace ?? (enableLiveHud ? 'human' : 'fast');
+  }
+
+  setPace(pace: ActionPace): void {
+    this.pace = pace;
+  }
+
+  getPace(): ActionPace {
+    return this.pace;
+  }
+
+  getTimings(): PaceTimings {
+    return PACE_PROFILES[this.pace];
+  }
+
+  getBatchInterStepDelayMs(): number {
+    return PACE_PROFILES[this.pace].batchInterStepMs;
+  }
 
   async execute(pageSession: CdpSession, cmd: ActionCommand): Promise<ActionReceipt> {
     const startTs = performance.now();
@@ -159,12 +221,25 @@ export class ActionActuator {
         }
         case 'type': {
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', 'type requires text in value');
+          const timings = this.getTimings();
           if (cmd.ref) {
             const binding = await resolvePrimary(cmd.ref);
             await this.clickTarget(pageSession, binding, 'left', 1, `type "${cmd.value.slice(0, 24)}"`);
           }
-          await pageSession.send('Input.insertText', { text: cmd.value });
+          if (timings.charDelayMs > 0 && cmd.value.length > 0) {
+            const stepSize = Math.max(1, Math.ceil(cmd.value.length / 20));
+            for (let pos = 0; pos < cmd.value.length; pos += stepSize) {
+              const chunk = cmd.value.slice(pos, pos + stepSize);
+              await pageSession.send('Input.insertText', { text: chunk });
+              if (pos + stepSize < cmd.value.length) {
+                await sleepMs(timings.charDelayMs);
+              }
+            }
+          } else {
+            await pageSession.send('Input.insertText', { text: cmd.value });
+          }
           if (cmd.submit) {
+            await sleepMs(timings.preClickPauseMs);
             await this.dispatchKeyPress(pageSession, 'Enter');
           }
           break;
@@ -173,6 +248,7 @@ export class ActionActuator {
         case 'select': {
           if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', `${cmd.op} requires value`);
+          const timings = this.getTimings();
           const binding = await resolvePrimary(cmd.ref);
           this.ensureNotDisabled(binding);
           const targetSession = this.resolveTargetSession(pageSession, binding);
@@ -181,11 +257,29 @@ export class ActionActuator {
           if (scrollCheck.scrolled) scrolledDuringAct = true;
 
           if (this.enableLiveHud && scrollCheck.rect) {
-            const cx = scrollCheck.rect.x + scrollCheck.rect.width / 2;
-            const cy = scrollCheck.rect.y + scrollCheck.rect.height / 2;
-            void this.emitHud(pageSession, cx, cy, `${cmd.op} ${cmd.ref} "${cmd.value.slice(0, 24)}"`, scrollCheck.rect);
+            const cx = scrollCheck.safePoint?.x ?? scrollCheck.rect.x + Math.min(28, scrollCheck.rect.width / 2);
+            const cy = scrollCheck.safePoint?.y ?? scrollCheck.rect.y + scrollCheck.rect.height / 2;
+            const hudDesc = `${cmd.op} ${cmd.ref} "${cmd.value.slice(0, 24)}"`;
+            if (timings.glideMs > 0) {
+              await this.emitHud(pageSession, cx, cy, hudDesc, scrollCheck.rect, 'move', timings.glideMs);
+              await pageSession.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy }).catch(() => {});
+              await sleepMs(timings.glideMs);
+              await this.emitHud(
+                pageSession,
+                cx,
+                cy,
+                hudDesc,
+                scrollCheck.rect,
+                cmd.op === 'fill' ? 'type' : 'click',
+                60
+              );
+              await sleepMs(timings.preClickPauseMs);
+            } else {
+              void this.emitHud(pageSession, cx, cy, hudDesc, scrollCheck.rect, 'type', 60);
+            }
           }
 
+          const useHumanStream = cmd.op === 'fill' && timings.charDelayMs > 0;
           const syncRes = await targetSession.send<{
             result?: {
               value?: {
@@ -198,7 +292,10 @@ export class ActionActuator {
               };
             };
           }>('Runtime.evaluate', {
-            expression: `window.__bp.syncValue(${binding.bpId}, ${JSON.stringify(cmd.value)})`,
+            expression: useHumanStream
+              ? `window.__bp.syncValueHumanized(${binding.bpId}, ${JSON.stringify(cmd.value)}, ${timings.charDelayMs})`
+              : `window.__bp.syncValue(${binding.bpId}, ${JSON.stringify(cmd.value)})`,
+            awaitPromise: useHumanStream,
             returnByValue: true,
           });
 
@@ -212,11 +309,17 @@ export class ActionActuator {
             valueMutatedDirectly = true;
           } else if (!syncInfo?.ok) {
             throw new BpError('INVALID_PARAMS', syncInfo?.reason ?? `Failed to ${cmd.op} ${cmd.ref}`);
-          } else if (syncInfo.previousValue !== syncInfo.currentValue) {
-            valueMutatedDirectly = true;
+          } else {
+            if (syncInfo.previousValue !== syncInfo.currentValue) {
+              valueMutatedDirectly = true;
+            }
+            if (cmd.op === 'select' && timings.postSelectPauseMs > 0) {
+              await sleepMs(timings.postSelectPauseMs);
+            }
           }
 
           if (cmd.submit) {
+            await sleepMs(timings.preClickPauseMs);
             await this.dispatchKeyPress(pageSession, 'Enter');
           }
           break;
@@ -244,10 +347,12 @@ export class ActionActuator {
           if (cmd.op !== 'hover') this.ensureNotDisabled(binding);
 
           if (cmd.op === 'hover') {
+            const timings = this.getTimings();
             const pt = await this.prepareClickCoordinates(pageSession, binding);
             if (pt.scrolled) scrolledDuringAct = true;
             if (this.enableLiveHud) {
-              void this.emitHud(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect);
+              await this.emitHud(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect, 'move', timings.glideMs);
+              await sleepMs(timings.glideMs);
             }
             await pageSession.send('Input.dispatchMouseEvent', {
               type: 'mouseMoved',
@@ -474,13 +579,15 @@ export class ActionActuator {
     x: number,
     y: number,
     label: string,
-    rect?: { x: number; y: number; width: number; height: number }
+    rect?: { x: number; y: number; width: number; height: number },
+    phase: 'move' | 'click' | 'type' = 'click',
+    glideMs = 210
   ): Promise<void> {
     await pageSession
       .send('Runtime.evaluate', {
         expression: `window.__bp?.showActionHud(${Number(x) || 0}, ${Number(y) || 0}, ${JSON.stringify(
           label
-        )}, ${rect ? JSON.stringify(rect) : 'undefined'})`,
+        )}, ${rect ? JSON.stringify(rect) : 'undefined'}, ${JSON.stringify(phase)}, ${Number(glideMs) || 60})`,
       })
       .catch(() => {});
   }
@@ -525,14 +632,20 @@ export class ActionActuator {
     }
 
     // 3. Click matched portal option physically
+    const timings = this.getTimings();
     if (this.enableLiveHud) {
-      void this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`);
+      if (timings.glideMs > 0) {
+        await this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`, undefined, 'move', timings.glideMs);
+        await sleepMs(timings.glideMs);
+      }
+      await this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`, undefined, 'click', 60);
     }
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: foundOption.x,
       y: foundOption.y,
     });
+    await sleepMs(timings.preClickPauseMs);
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x: foundOption.x,
@@ -541,6 +654,7 @@ export class ActionActuator {
       buttons: 1,
       clickCount: 1,
     });
+    await sleepMs(timings.pressHoldMs);
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
       x: foundOption.x,
@@ -579,6 +693,7 @@ export class ActionActuator {
     await this.dispatchKeyPress(pageSession, 'Backspace');
 
     // Type character-by-character with full keyDown + char + keyUp events for keydown-driven masks
+    const timings = this.getTimings();
     for (const ch of text) {
       const upperCode = ch.toUpperCase().charCodeAt(0);
       await pageSession.send('Input.dispatchKeyEvent', {
@@ -593,6 +708,9 @@ export class ActionActuator {
         key: ch,
         windowsVirtualKeyCode: upperCode,
       });
+      if (timings.charDelayMs > 0) {
+        await sleepMs(timings.charDelayMs);
+      }
     }
 
     // Trigger blur/change commit on target
@@ -743,15 +861,28 @@ export class ActionActuator {
     clickCount: number,
     hudLabel?: string
   ): Promise<boolean> {
+    const timings = this.getTimings();
     const pt = await this.prepareClickCoordinates(pageSession, binding);
-    if (this.enableLiveHud && hudLabel) {
-      void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect);
+
+    if (this.enableLiveHud && hudLabel && timings.glideMs > 0) {
+      await this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'move', timings.glideMs);
+      await pageSession.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: pt.x,
+        y: pt.y,
+      });
+      await sleepMs(timings.glideMs + timings.preClickPauseMs);
+      await this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click', 60);
+    } else {
+      if (this.enableLiveHud && hudLabel) {
+        void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click', 60);
+      }
+      await pageSession.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: pt.x,
+        y: pt.y,
+      });
     }
-    await pageSession.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: pt.x,
-      y: pt.y,
-    });
 
     for (let c = 1; c <= clickCount; c++) {
       await pageSession.send('Input.dispatchMouseEvent', {
@@ -762,6 +893,7 @@ export class ActionActuator {
         buttons: button === 'left' ? 1 : 2,
         clickCount: c,
       });
+      await sleepMs(timings.pressHoldMs);
       await pageSession.send('Input.dispatchMouseEvent', {
         type: 'mouseReleased',
         x: pt.x,

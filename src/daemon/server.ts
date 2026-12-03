@@ -252,6 +252,7 @@ export class DaemonServer {
           cdpUrl: p.cdpUrl,
           targetUrlFilter: p.targetUrlFilter,
           sessionId: p.sessionId ?? sid,
+          pace: p.pace,
           softErrorRules: p.softErrorRules,
         };
         const targetId = attachParams.sessionId!;

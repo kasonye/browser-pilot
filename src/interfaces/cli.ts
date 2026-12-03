@@ -113,9 +113,9 @@ function printHelp(): void {
   console.log(`Browser-Pilot (bp) — Dual-Engine (CDP + Firefox BiDi) Interactive Browser QA Engine
 
 Usage:
-  bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
-  bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
-  bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>]
+  bp open [url] [-s <session>] [--role <name>] [--headless] [--pace human|fast|slow] [--channel chrome|msedge|chromium|firefox]
+  bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--pace human|fast|slow] [--filter <urlSubstr>] [-s <session>]
+  bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>] [--pace human|fast|slow]
   bp dialog [--accept | --dismiss] [--prompt <text>] [--once] [--clear] [-s <session>]
   bp baseline <save|diff> <name> [--out <diff.png>] [-s <session>]
   bp obs [--full] [--no-fold] [--scope <ref>] [--find <text>] [--som <file.webp>] [-s <session>]
@@ -281,6 +281,7 @@ async function main(): Promise<void> {
           url,
           role: strFlag(flags, 'role'),
           headless: boolFlag(flags, 'headless'),
+          pace: strFlag(flags, 'pace') as any,
           browserChannel: strFlag(flags, 'channel') as any,
         },
         sessionId
@@ -304,6 +305,7 @@ async function main(): Promise<void> {
           mode,
           cdpUrl: strFlag(flags, 'cdp'),
           targetUrlFilter: strFlag(flags, 'filter'),
+          pace: strFlag(flags, 'pace') as any,
         },
         sessionId === 'default' ? 'live' : sessionId
       );
@@ -431,6 +433,7 @@ async function main(): Promise<void> {
         offline: boolFlag(flags, 'offline') ? true : boolFlag(flags, 'online') ? false : undefined,
         timezoneId: strFlag(flags, 'timezone', 'tz'),
         locale: strFlag(flags, 'locale'),
+        pace: strFlag(flags, 'pace') as any,
       };
       const res = await client.call('session.emulate', opts as Record<string, unknown>, sessionId);
       output(res, `[Emulate] Applied environment overrides: ${JSON.stringify(res)}`);

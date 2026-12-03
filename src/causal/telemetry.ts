@@ -96,8 +96,12 @@ export class TelemetryMonitor {
               found.filePath = finalFile;
             }
           } catch {
-            // keep guidFile path if target locked
-            found.filePath = guidFile;
+            try {
+              fs.copyFileSync(guidFile, finalFile);
+              found.filePath = finalFile;
+            } catch {
+              found.filePath = guidFile;
+            }
           }
         }
         found.state = params.state;
@@ -481,6 +485,10 @@ export class TelemetryMonitor {
       }
     }
     return slowest;
+  }
+
+  getCompletedDownloads(): Array<{ guid: string; suggestedFilename: string; filePath?: string }> {
+    return this.downloads.filter((d) => d.state === 'completed');
   }
 
   clear(): void {

@@ -207,7 +207,7 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
     expect((await session.assert({ visibleText: 'PROMPT:Firefox QA Reject' })).passed).toBe(true);
 
     // 2. Auto-download CSV verification in Firefox
-    await session.act({ op: 'click', ref: exportLink.ref, expectEffect: false });
+    await session.act({ op: 'click', ref: exportLink.ref });
     expect((await session.assert({ downloadedFile: 'orders-*.csv' })).passed).toBe(true);
 
     // 3. In-browser <canvas> Visual Baseline Diff in Gecko

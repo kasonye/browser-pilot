@@ -440,15 +440,12 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     expect((await session.assert({ visibleText: 'PROMPT:Duplicate Invoice #99' })).passed).toBe(true);
 
     // 3. Trigger CSV export download and verify non-empty file completion + perf budget gates!
-    await session.act({ op: 'click', ref: exportLink.ref, expectEffect: false });
+    await session.act({ op: 'click', ref: exportLink.ref });
     const dlAssert = await session.assert({
       downloadedFile: 'orders-*.csv',
       maxApiLatencyMs: 3000,
       maxCls: 0.9,
     });
-    if (!dlAssert.passed) {
-      console.error('Scenario 17 dlAssert failed:\n' + dlAssert.formatted);
-    }
     expect(dlAssert.passed).toBe(true);
   }, 15_000);
 
@@ -493,5 +490,38 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     expect(specCode).toContain(`page.getByRole("option", { name: "Cybersecurity" }).click()`);
     expect(specCode).toContain(`expect(page.getByText("APPROVED_VIA_FIBER").first()).toBeVisible()`);
     expect(specCode).not.toContain(`Found visible text matching`);
+  });
+
+  it('Scenario 19 (v0.5.1): Humanized progressive typing cadence & realistic SVG mouse pointer HUD', async () => {
+    await session.emulate({ pace: 'human' });
+    const snap = await session.observe({ full: true });
+    const refInput = snap.nodes.find((n) => n.name === 'Order Reference')!;
+    const submitBtn = snap.nodes.find((n) => n.name === 'Submit Controlled')!;
+
+    // Humanized fill streams characters progressively (~28ms/char) while preserving React _valueTracker!
+    const t0 = performance.now();
+    const fillRes = await session.act({ op: 'fill', ref: refInput.ref, value: 'HUMAN-9988' });
+    const elapsedMs = performance.now() - t0;
+    expect(fillRes.ok).toBe(true);
+    expect(elapsedMs).toBeGreaterThanOrEqual(180);
+
+    await session.act({ op: 'click', ref: submitBtn.ref });
+    expect((await session.assert({ visibleText: 'SUBMITTED:HUMAN-9988:' })).passed).toBe(true);
+
+    // Verify HUD mounts a realistic SVG pointer arrow rather than a red laser dot
+    const hudEval = await session.act({
+      op: 'eval',
+      value: `(() => {
+        window.__bp.showActionHud(180, 160, 'click e1', { x: 150, y: 145, width: 80, height: 32 }, 'click', 210);
+        const cur = document.getElementById('__bp_hud_cursor__');
+        return {
+          hasSvgPointer: Boolean(cur && cur.querySelector('svg path')),
+          hasRedBg: Boolean(cur && cur.style.background.includes('239'))
+        };
+      })()`,
+    });
+    expect(hudEval.evalResult).toEqual({ hasSvgPointer: true, hasRedBg: false });
+
+    await session.emulate({ pace: 'fast' });
   });
 });

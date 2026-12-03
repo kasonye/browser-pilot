@@ -196,6 +196,8 @@ export interface MockRuleInfo extends MockRuleInput {
   hitCount: number;
 }
 
+export type ActionPace = 'human' | 'fast' | 'slow';
+
 export interface EmulationOptions {
   device?: 'desktop' | 'tablet' | 'mobile';
   viewport?: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
@@ -203,6 +205,7 @@ export interface EmulationOptions {
   offline?: boolean;
   timezoneId?: string;
   locale?: string;
+  pace?: ActionPace;
 }
 
 export interface AssertResult {
@@ -216,6 +219,7 @@ export interface SessionOpenParams {
   url?: string;
   role?: string;
   headless?: boolean;
+  pace?: ActionPace;
   browserChannel?: 'chrome' | 'msedge' | 'chromium' | 'firefox';
   executablePath?: string;
   viewport?: { width: number; height: number };
@@ -227,6 +231,7 @@ export interface SessionAttachParams {
   mode: 'chrome-auto' | 'cdp-url' | 'extension' | 'firefox-bidi';
   cdpUrl?: string;
   targetUrlFilter?: string;
+  pace?: ActionPace;
   softErrorRules?: SoftErrorRuleConfig;
 }
 

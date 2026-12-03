@@ -51,6 +51,11 @@ const TOOLS_DEFINITION = [
         offline: { type: 'boolean', description: 'Toggle offline network disconnection' },
         timezoneId: { type: 'string', description: 'IANA timezone ID (e.g. "Asia/Tokyo", "America/New_York")' },
         locale: { type: 'string', description: 'BCP-47 locale override (e.g. "ja-JP", "en-US")' },
+        pace: {
+          type: 'string',
+          enum: ['human', 'fast', 'slow'],
+          description: 'Action pacing: "human" (default in headed mode: natural pointer glide & progressive typing), "slow" (demo pace), or "fast" (instant)',
+        },
         dialogAction: { type: 'string', enum: ['accept', 'dismiss'], description: 'Policy for next alert/confirm/prompt' },
         promptText: { type: 'string', description: 'Text input for window.prompt() dialog' },
         baselineName: { type: 'string', description: 'Visual baseline name for save_baseline / diff_baseline' },
@@ -218,6 +223,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
               url: args.url,
               role: args.role,
               headless: args.headless,
+              pace: args.pace,
               browserChannel: args.channel,
             },
             sid
@@ -228,7 +234,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
           const targetSid = args.sessionId ?? 'live';
           const r = await client.call(
             'session.attach',
-            { sessionId: targetSid, mode: args.attachMode ?? 'chrome-auto', cdpUrl: args.cdpUrl },
+            { sessionId: targetSid, mode: args.attachMode ?? 'chrome-auto', cdpUrl: args.cdpUrl, pace: args.pace },
             targetSid
           );
           return { text: `[Attached "${r.sessionId}"]\n${r.snapshot.formatted}` };
@@ -266,6 +272,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}): Pro
               offline: args.offline,
               timezoneId: args.timezoneId,
               locale: args.locale,
+              pace: args.pace,
             },
             sid
           );
@@ -402,7 +409,7 @@ async function handleJsonRpcMessage(msg: any): Promise<void> {
           result: {
             protocolVersion: clientProto,
             capabilities: { tools: {} },
-            serverInfo: { name: 'browser-pilot', version: '0.5.0' },
+            serverInfo: { name: 'browser-pilot', version: '0.5.1' },
           },
         });
         return;
