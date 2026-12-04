@@ -61,7 +61,7 @@ export class PerceptionEngine {
     if (!INPAGE_BUNDLE_SOURCE) return;
     const check = await pageSession
       .send<{ result?: { value?: boolean } }>('Runtime.evaluate', {
-        expression: 'Boolean(window.__bp)',
+        expression: `window.__bp?.runtimeVersion === '0.5.3'`,
         returnByValue: true,
       })
       .catch(() => ({ result: { value: false } }));

@@ -80,6 +80,7 @@ declare global {
 
 const SOM_ROOT_ID = '__bp_som_overlay_root__';
 const HUD_ROOT_ID = '__bp_live_hud_root__';
+const BP_RUNTIME_VERSION = '0.5.3';
 
 const NATIVE_INTERACTIVE_TAGS = new Set([
   'BUTTON',
@@ -125,6 +126,7 @@ const SEMANTIC_LANDMARK_ROLES = new Set([
 ]);
 
 class BrowserPilotInPageRuntime {
+  public readonly runtimeVersion = BP_RUNTIME_VERSION;
   private nextId = 1;
   private readonly elToId = new WeakMap<Element, number>();
   private readonly idToEl = new Map<number, WeakRef<Element>>();
@@ -1509,6 +1511,7 @@ class BrowserPilotInPageRuntime {
   }
 
   private hudFadeTimer?: number;
+  private focusRingTimer?: number;
   private hudMoveAnimId?: number;
   private lastHudPos?: { x: number; y: number };
 
@@ -1593,7 +1596,7 @@ class BrowserPilotInPageRuntime {
       const focusRing = document.createElement('div');
       focusRing.id = '__bp_hud_focus_ring__';
       focusRing.style.cssText =
-        'position:fixed;display:none;border:2px solid rgba(59,130,246,0.78);border-radius:5px;background:rgba(59,130,246,0.05);box-shadow:0 0 0 3px rgba(59,130,246,0.16);transition:left 150ms ease,top 150ms ease,width 150ms ease,height 150ms ease,opacity 180ms ease;z-index:2;';
+        'position:fixed;display:none;border:1.5px solid rgba(59,130,246,0.55);border-radius:4px;background:transparent;transition:opacity 150ms ease;z-index:2;';
       root.appendChild(focusRing);
 
       const pill = document.createElement('div');
@@ -1629,10 +1632,15 @@ class BrowserPilotInPageRuntime {
     toY: number,
     durationMs: number,
     stepLabel: string,
-    targetBox?: { x: number; y: number; width: number; height: number }
+    _targetBox?: { x: number; y: number; width: number; height: number }
   ): Promise<void> {
     const root = this.ensureHudRoot();
     const cursor = document.getElementById('__bp_hud_cursor__');
+    const focusRing = document.getElementById('__bp_hud_focus_ring__');
+    if (focusRing) {
+      focusRing.style.opacity = '0';
+      focusRing.style.display = 'none';
+    }
     const pill = document.getElementById('__bp_hud_pill__');
     if (pill && stepLabel) {
       pill.textContent = `Browser-Pilot · ${stepLabel}`;
@@ -1700,17 +1708,6 @@ class BrowserPilotInPageRuntime {
         } else {
           this.hudMoveAnimId = undefined;
           this.lastHudPos = { x: toX, y: toY };
-          if (targetBox && targetBox.width > 0 && targetBox.height > 0) {
-            const focusRing = document.getElementById('__bp_hud_focus_ring__');
-            if (focusRing) {
-              focusRing.style.display = 'block';
-              focusRing.style.opacity = '1';
-              focusRing.style.left = `${targetBox.x - 2}px`;
-              focusRing.style.top = `${targetBox.y - 2}px`;
-              focusRing.style.width = `${targetBox.width + 4}px`;
-              focusRing.style.height = `${targetBox.height + 4}px`;
-            }
-          }
           resolve();
         }
       };
@@ -1755,17 +1752,24 @@ class BrowserPilotInPageRuntime {
 
     const focusRing = document.getElementById('__bp_hud_focus_ring__');
     if (focusRing) {
-      if (targetBox && targetBox.width > 0 && targetBox.height > 0) {
+      if (this.focusRingTimer) clearTimeout(this.focusRingTimer);
+      if (targetBox && targetBox.width > 0 && targetBox.height > 0 && phase === 'click') {
+        focusRing.style.left = `${targetBox.x - 1}px`;
+        focusRing.style.top = `${targetBox.y - 1}px`;
+        focusRing.style.width = `${targetBox.width + 2}px`;
+        focusRing.style.height = `${targetBox.height + 2}px`;
         focusRing.style.display = 'block';
-        focusRing.style.opacity = '1';
-        focusRing.style.left = `${targetBox.x - 2}px`;
-        focusRing.style.top = `${targetBox.y - 2}px`;
-        focusRing.style.width = `${targetBox.width + 4}px`;
-        focusRing.style.height = `${targetBox.height + 4}px`;
-        focusRing.style.borderColor =
-          phase === 'type' ? 'rgba(37,99,235,0.88)' : 'rgba(59,130,246,0.68)';
-      } else if (phase !== 'move') {
+        focusRing.style.opacity = '0.85';
+        // Auto-dismiss highlight box within 180ms so closed popups/dropdowns never leave lingering boxes!
+        this.focusRingTimer = window.setTimeout(() => {
+          focusRing.style.opacity = '0';
+          window.setTimeout(() => {
+            if (focusRing.style.opacity === '0') focusRing.style.display = 'none';
+          }, 160);
+        }, 180);
+      } else {
         focusRing.style.opacity = '0';
+        focusRing.style.display = 'none';
       }
     }
 
@@ -1958,6 +1962,7 @@ function ownerIsIframeBody(el: Element): boolean {
   return el.tagName === 'BODY' && window.parent !== window;
 }
 
-if (typeof window !== 'undefined' && !window.__bp) {
+if (typeof window !== 'undefined' && window.__bp?.runtimeVersion !== BP_RUNTIME_VERSION) {
+  document.getElementById(HUD_ROOT_ID)?.remove();
   window.__bp = new BrowserPilotInPageRuntime();
 }
