@@ -220,4 +220,24 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
     const fxDiff = await session.diffBaseline(fxBase, path.join(tempDir, 'fx-diff.png'));
     expect(fxDiff.diffPixels).toBeGreaterThan(100);
   }, 15_000);
+
+  it('FX-9 (v0.6): Detects [dblclick-only] & [click/dblclick] rows, avoids nested row button & executes dblclick in Gecko BiDi', async () => {
+    const snap = await session.observe({ full: true });
+    const row1 = snap.nodes.find((n) => n.role === 'row' && n.name.includes('DOC-1001'))!;
+    const row2 = snap.nodes.find((n) => n.role === 'row' && n.name.includes('DOC-1002'))!;
+
+    expect(snap.formatted).toContain('dblclick-only');
+    expect(snap.formatted).toContain('click/dblclick');
+
+    // Auto-upgrade click -> dblclick in Firefox BiDi + child button avoidance
+    const r1 = await session.act({ op: 'click', ref: row1.ref });
+    expect(r1.ok).toBe(true);
+    expect(r1.action.op).toBe('dblclick');
+    expect((await session.assert({ visibleText: 'OPENED_DBL_ONLY:DOC-1001' })).passed).toBe(true);
+
+    // True BiDi double-click (without pointerMove resetting Gecko DoubleClickTracker!)
+    const r2 = await session.act({ op: 'dblclick', ref: row2.ref });
+    expect(r2.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'ENTERED_DETAIL:DOC-1002' })).passed).toBe(true);
+  });
 });

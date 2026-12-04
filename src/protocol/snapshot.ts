@@ -19,6 +19,8 @@ export type InteractiveSource =
   | 'cursor'
   | 'editable';
 
+export type ActionTrigger = 'click' | 'dblclick' | 'rightclick' | 'hover' | 'drag';
+
 export interface NodeStates {
   disabled?: boolean;
   checked?: boolean | 'mixed';
@@ -57,6 +59,7 @@ export interface SemanticNode {
   description?: string;
   interactive: boolean;
   interactiveSource?: InteractiveSource;
+  triggers?: ActionTrigger[];
   box: Rect;
   safePoint?: Point;
   inViewport: boolean;

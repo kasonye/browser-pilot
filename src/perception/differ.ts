@@ -243,6 +243,24 @@ export function formatSingleNode(node: SemanticNode, indentLevel = 0): string {
   }
 
   const flags: string[] = [];
+  if (node.triggers && node.triggers.length > 0) {
+    const hasDbl = node.triggers.includes('dblclick');
+    const hasClick = node.triggers.includes('click');
+    if (hasDbl && !hasClick) {
+      flags.push('dblclick-only');
+    } else if (hasDbl && hasClick) {
+      flags.push('click/dblclick');
+    }
+    if (node.triggers.includes('rightclick')) {
+      flags.push('rightclick-menu');
+    }
+    if (node.triggers.includes('hover') && !hasClick && !hasDbl) {
+      flags.push('hover-only');
+    }
+    if (node.triggers.includes('drag')) {
+      flags.push('draggable');
+    }
+  }
   if (node.states.disabled) flags.push('disabled');
   if (node.states.checked === true) flags.push('checked');
   else if (node.states.checked === 'mixed') flags.push('mixed');

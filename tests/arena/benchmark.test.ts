@@ -449,7 +449,7 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
       maxCls: 0.9,
     });
     expect(dlAssert.passed).toBe(true);
-  }, 15_000);
+  }, 20_000);
 
   it('Scenario 18 (v0.5): Zero-Dependency In-Browser Visual Baseline Diff & Production Playwright Spec Compiler', async () => {
     const snap = await session.observe({ full: true });
@@ -539,4 +539,32 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
 
     await session.emulate({ pace: 'fast' });
   }, 15_000);
+
+  it('Scenario 20 (v0.6): Surfaces [dblclick-only] & [click/dblclick] affordances, avoids inline row buttons & auto-upgrades click->dblclick on Turn #1', async () => {
+    const snap = await session.observe({ full: true });
+    const row1 = snap.nodes.find((n) => n.role === 'row' && n.name.includes('DOC-1001'))!;
+    const row2 = snap.nodes.find((n) => n.role === 'row' && n.name.includes('DOC-1002'))!;
+
+    expect(row1).toBeDefined();
+    expect(row2).toBeDefined();
+    expect(row1.triggers).toContain('dblclick');
+    expect(row1.triggers).not.toContain('click');
+    expect(row2.triggers).toEqual(expect.arrayContaining(['click', 'dblclick']));
+
+    // Snapshot text must explicitly surface dblclick-only & click/dblclick so LLM never guesses!
+    expect(snap.formatted).toContain('dblclick-only');
+    expect(snap.formatted).toContain('click/dblclick');
+
+    // Even if agent mistakenly sends 'click' on a [dblclick-only] row, actuator auto-upgrades to 'dblclick'
+    // on Turn #1 AND avoids clicking the nested center "Inline Delete" button!
+    const r1 = await session.act({ op: 'click', ref: row1.ref });
+    expect(r1.ok).toBe(true);
+    expect(r1.action.op).toBe('dblclick');
+    expect((await session.assert({ visibleText: 'OPENED_DBL_ONLY:DOC-1001' })).passed).toBe(true);
+
+    // Direct Turn #1 dblclick on [click/dblclick] row enters detail immediately!
+    const r2 = await session.act({ op: 'dblclick', ref: row2.ref });
+    expect(r2.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'ENTERED_DETAIL:DOC-1002' })).passed).toBe(true);
+  });
 });

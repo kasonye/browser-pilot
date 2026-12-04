@@ -16,7 +16,8 @@ description: 'Drive a real live browser interactively like a human QA engineer u
 2. **Always act on live \`ref\` IDs (\`e1\`, \`e2\`, ...)** from the latest snapshot or action receipt. Never guess CSS/XPath selectors.
 3. **Prefer \`bp_*\` MCP tools (if connected) or \`${cliCommand}\` CLI commands** seamlessly—both connect to the same persistent local daemon.
 4. **Read the \`[Telemetry]\` & \`[Result]\` lines on every step**: Browser-Pilot automatically verifies post-action causal effects (\`NO_EFFECT\` catches silent failed clicks!) and surfaces \`HTTP 4xx/5xx\`, \`SOFT_API_ERROR\` (HTTP 200 with error JSON), and \`Console Error\`.
-5. **Use Guarded Micro-Batches (\`${cliCommand} batch\` or \`bp_act\` with \`steps[]\`) for multi-field forms**: Fill an entire form and submit in 1 turn—the built-in circuit breaker automatically halts if any unexpected modal, validation error, or API error occurs mid-batch.
+5. **Respect Snapshot Gesture Affordance Tags (\`[dblclick-only]\`, \`[click/dblclick]\`, \`[rightclick-menu]\`, \`[hover-only]\`, \`[draggable]\`)**: When a table row, tree node, or card displays \`[dblclick-only]\` or \`[click/dblclick]\` and your goal is to open/enter its detail view, ALWAYS execute \`dblclick\` (\`op: "dblclick"\`) directly on the FIRST attempt—NEVER waste a turn trying single \`click\` first!
+6. **Use Guarded Micro-Batches (\`${cliCommand} batch\` or \`bp_act\` with \`steps[]\`) for multi-field forms**: Fill an entire form and submit cleanly—the built-in circuit breaker automatically halts if any unexpected modal, validation error, or API error occurs mid-batch.
 
 ## Core Commands
 
@@ -84,6 +85,7 @@ export const STRICT_QA_RULE_BLOCK = `
 ## Browser Verification & QA Rules (Browser-Pilot)
 - **Prohibit Blind Script Trial-and-Error**: Do NOT write temporary one-off Playwright/Python/Node scripts to blindly guess DOM selectors or debug UI flows.
 - **Mandatory Interactive Live Verification**: Always use \`bp\` (Browser-Pilot CLI) or \`bp_*\` MCP tools (\`bp_session\`, \`bp_observe\`, \`bp_act\`, \`bp_assert\`, \`bp_telemetry\`, \`bp_report\`) to open a persistent browser session, inspect live \`[eN]\` semantic refs, act step-by-step (or via guarded micro-batch), and verify both UI state and \`[Telemetry]\` API/Console health.
+- **First-Turn Gesture Precision**: Check snapshot affordance flags (\`[dblclick-only]\`, \`[click/dblclick]\`, \`[rightclick-menu]\`, \`[hover-only]\`) before acting; use \`dblclick\` directly on the first attempt when opening rows/items marked with \`dblclick\`.
 - **Export Only After Live Verification**: Only generate \`.spec.ts\` regression scripts AFTER the exact flow has been interactively verified end-to-end in the live browser.
 <!-- browser-pilot-qa-rules:end -->
 `.trim();

@@ -143,6 +143,28 @@ const ARENA_HTML = `<!DOCTYPE html>
         <div id="visual-banner" style="padding:8px;background:#e0f2fe;border-radius:4px;margin-top:6px;">Visual Status: Normal</div>
       </div>
     </section>
+
+    <!-- 11. v0.6 Gesture Affordance & Row Double-Click Precision Lab -->
+    <section class="panel">
+      <h2>11. Double-Click &amp; Row Gesture Lab</h2>
+      <table id="gesture-table" style="width:100%;border-collapse:collapse;font-size:13px;">
+        <tbody id="gesture-tbody">
+          <tr id="dbl-only-row" style="border-bottom:1px solid #cbd5e1;">
+            <td style="padding:6px;">DOC-1001</td>
+            <td style="padding:6px;text-align:center;">
+              <button id="row-inline-del" class="btn" onclick="event.stopPropagation(); document.getElementById('gesture-status').textContent='WRONG_NESTED_BTN';">Inline Delete</button>
+            </td>
+            <td style="padding:6px;">DblClick-Only Record</td>
+          </tr>
+          <tr id="select-or-open-row" style="cursor:pointer;">
+            <td style="padding:6px;">DOC-1002</td>
+            <td style="padding:6px;">Active</td>
+            <td style="padding:6px;">Select Or DblClick Record</td>
+          </tr>
+        </tbody>
+      </table>
+      <span id="gesture-status">gesture:idle</span>
+    </section>
   </div>
 
   <!-- Modal Overlay -->
@@ -431,6 +453,28 @@ const ARENA_HTML = `<!DOCTYPE html>
       b.style.padding = '8px';
       b.textContent = 'Visual Status: Normal';
     });
+
+    // 16. v0.6 Row Double-Click & Vue 3 _vei / React __reactProps$ Gesture Introspection
+    const dblOnlyRow = document.getElementById('dbl-only-row');
+    const openDblOnly = () => {
+      document.getElementById('gesture-status').textContent = 'OPENED_DBL_ONLY:DOC-1001';
+    };
+    dblOnlyRow['__reactProps$77z'] = { onDoubleClick: openDblOnly };
+    dblOnlyRow.addEventListener('dblclick', openDblOnly);
+
+    const dualRow = document.getElementById('select-or-open-row');
+    const selectDual = () => {
+      document.getElementById('gesture-status').textContent = 'ROW_SELECTED:DOC-1002';
+    };
+    const enterDual = () => {
+      document.getElementById('gesture-status').textContent = 'ENTERED_DETAIL:DOC-1002';
+    };
+    dualRow._vei = {
+      onClick: { value: selectDual },
+      onDblclick: { value: enterDual },
+    };
+    dualRow.addEventListener('click', selectDual);
+    dualRow.addEventListener('dblclick', enterDual);
   </script>
 </body>
 </html>`;

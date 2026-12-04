@@ -51,9 +51,10 @@ Browser-Pilot 从底层协议与页面微内核层面一次性解决了上述问
 - **Mozilla Firefox（v129+ / v141+ Gecko 火狐内核）**：通过 `--channel firefox` 原生直连 Firefox 内置的 **W3C WebDriver BiDi** 双向 WebSocket 引擎（**零 `geckodriver` 依赖**），包括通过 `network.addDataCollector` 实现与 Chrome 一致的 HTTP 200 JSON 业务软报错嗅探。
 - 守护进程采用 Windows Named Pipe / Unix Domain Socket，本地 IPC 往返 `< 2ms`。
 
-### 2. 四维渲染融合感知、大表格智能折叠 + 增量结构 Diff
-- 单次并行拉取 `DOMSnapshot`（含真实绘制层序 `paintOrders`）+ `AXTree` + 页面常驻探针（穿透提取无 ARIA 语义的 React `__reactProps$`、Vue 事件绑定与 `contenteditable` 富文本）+ 可选 **Set-of-Mark (`[e12]`)** 防重叠高清视觉锚点截图。
-- **五点命中求解与跨域 Iframe 坐标矩阵对齐**：数学级屏蔽被 Modal 遮罩挡在底层的背景按钮；按钮中心被角标局部遮挡时自动偏移至安全象限；同时支持同源与独立进程跨域 `OOP-Iframe` 的视口坐标自动叠加。
+### 2. 四维渲染融合感知、首回合手势精确透视 + 增量结构 Diff
+- 单次并行拉取 `DOMSnapshot`（含真实绘制层序 `paintOrders`）+ `AXTree` + **Blink C++ `DOMDebugger.getEventListeners` 全树监听器表** + 页面常驻探针（穿透提取 React `__reactProps$/__reactFiber$`、Vue 3 生产态 `_vei`、原生 `addEventListener` 及表格 `TBODY/TABLE` 委托事件）。
+- **首回合手势标签直出（`[dblclick-only]` / `[click/dblclick]` / `[rightclick-menu]` / `[hover-only]`）**：在首次观察快照中直接标明需双击打开的表格行与卡片，彻底告别“先盲点一次单击失败后再试双击”的低效试错；对仅绑定双击的节点自动将误发的 `click` 升维为 `dblclick`，且点击表格行时自动避开行内嵌套的删除/下载子按钮。
+- **六点命中求解与跨域 Iframe 坐标矩阵对齐**：数学级屏蔽被 Modal 遮罩挡在底层的背景按钮；按钮中心被角标局部遮挡时自动偏移至安全象限；同时支持同源与独立进程跨域 `OOP-Iframe` 的视口坐标自动叠加。
 - **大表格同构行智能折叠与增量 Delta（节省 80%～90% Token）**：遇到长数据表自动折叠中间重复行（完整保留表头、首尾样本行与表格下方的翻页/提交按钮，可通过 `--no-fold` 展开），同页交互仅回传增量变更节点。
 
 ### 3. 一步穿透自定义下拉、物理键流回退 + 自愈型受保护微批

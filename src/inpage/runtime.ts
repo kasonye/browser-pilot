@@ -18,6 +18,7 @@ export interface RawProbedNode {
   description?: string;
   interactive: boolean;
   interactiveSource?: 'native' | 'aria' | 'react' | 'vue' | 'listener' | 'cursor' | 'editable';
+  triggers?: Array<'click' | 'dblclick' | 'rightclick' | 'hover' | 'drag'>;
   rect: { x: number; y: number; width: number; height: number };
   safePoint?: { x: number; y: number };
   inViewport: boolean;
@@ -80,7 +81,64 @@ declare global {
 
 const SOM_ROOT_ID = '__bp_som_overlay_root__';
 const HUD_ROOT_ID = '__bp_live_hud_root__';
-const BP_RUNTIME_VERSION = '0.5.3';
+const BP_RUNTIME_VERSION = '0.6.0';
+
+const TRACKED_DOM_EVENTS = new Set([
+  'click',
+  'dblclick',
+  'contextmenu',
+  'mouseenter',
+  'mouseover',
+  'dragstart',
+]);
+
+declare global {
+  interface Window {
+    __bpListenerMap?: WeakMap<EventTarget, Set<string>>;
+    __bpEventHooked?: boolean;
+  }
+}
+
+function ensureNativeEventHook(): WeakMap<EventTarget, Set<string>> {
+  if (!window.__bpListenerMap) {
+    window.__bpListenerMap = new WeakMap<EventTarget, Set<string>>();
+  }
+  if (!window.__bpEventHooked && typeof EventTarget !== 'undefined') {
+    window.__bpEventHooked = true;
+    const map = window.__bpListenerMap;
+    const origAdd = EventTarget.prototype.addEventListener;
+    const origRemove = EventTarget.prototype.removeEventListener;
+
+    EventTarget.prototype.addEventListener = function (
+      type: string,
+      listener: any,
+      options?: boolean | AddEventListenerOptions
+    ) {
+      if (listener && TRACKED_DOM_EVENTS.has(type) && this instanceof Element) {
+        let set = map.get(this);
+        if (!set) {
+          set = new Set<string>();
+          map.set(this, set);
+        }
+        set.add(type);
+      }
+      return origAdd.call(this, type, listener, options);
+    };
+
+    EventTarget.prototype.removeEventListener = function (
+      type: string,
+      listener: any,
+      options?: boolean | EventListenerOptions
+    ) {
+      return origRemove.call(this, type, listener, options);
+    };
+  }
+  return window.__bpListenerMap;
+}
+
+if (typeof window !== 'undefined') {
+  ensureNativeEventHook();
+}
 
 const NATIVE_INTERACTIVE_TAGS = new Set([
   'BUTTON',
@@ -241,22 +299,57 @@ class BrowserPilotInPageRuntime {
 
   private inspectFrameworkBinding(el: Element): {
     source?: 'react' | 'vue' | 'listener';
+    triggers: Array<'click' | 'dblclick' | 'rightclick' | 'hover' | 'drag'>;
     labelHint?: string;
     disabledHint?: boolean;
   } {
+    const triggerSet = new Set<'click' | 'dblclick' | 'rightclick' | 'hover' | 'drag'>();
+    let source: 'react' | 'vue' | 'listener' | undefined;
+    let labelHint: string | undefined;
+    let disabledHint: boolean | undefined;
+
     const keys = Object.keys(el);
     for (const key of keys) {
-      if (key.startsWith('__reactProps$')) {
-        const props = (el as any)[key];
+      if (key.startsWith('__reactProps$') || key.startsWith('__reactFiber$')) {
+        const raw = (el as any)[key];
+        const props = key.startsWith('__reactProps$') ? raw : raw?.memoizedProps;
         if (props && typeof props === 'object') {
-          const hasClick =
+          if (
             typeof props.onClick === 'function' ||
             typeof props.onMouseDown === 'function' ||
             typeof props.onPointerDown === 'function' ||
             typeof props.onChange === 'function' ||
-            typeof props.onSelect === 'function';
-          const labelHint =
-            typeof props['aria-label'] === 'string'
+            typeof props.onSelect === 'function'
+          ) {
+            triggerSet.add('click');
+            source = source ?? 'react';
+          }
+          if (
+            typeof props.onDoubleClick === 'function' ||
+            typeof props.onDoubleClickCapture === 'function'
+          ) {
+            triggerSet.add('dblclick');
+            source = source ?? 'react';
+          }
+          if (typeof props.onContextMenu === 'function') {
+            triggerSet.add('rightclick');
+            source = source ?? 'react';
+          }
+          if (
+            (typeof props.onMouseEnter === 'function' || typeof props.onMouseOver === 'function') &&
+            !triggerSet.has('click')
+          ) {
+            triggerSet.add('hover');
+            source = source ?? 'react';
+          }
+          if (typeof props.onDragStart === 'function' || props.draggable === true) {
+            triggerSet.add('drag');
+            source = source ?? 'react';
+          }
+
+          labelHint =
+            labelHint ??
+            (typeof props['aria-label'] === 'string'
               ? props['aria-label']
               : typeof props.title === 'string'
                 ? props.title
@@ -264,38 +357,187 @@ class BrowserPilotInPageRuntime {
                   ? props.placeholder
                   : typeof props.label === 'string'
                     ? props.label
-                    : undefined;
-          const disabledHint = Boolean(props.disabled || props.isDisabled || props.loading);
-          if (hasClick) {
-            return { source: 'react', labelHint, disabledHint };
-          }
-          if (labelHint || disabledHint) {
-            return { labelHint, disabledHint };
+                    : undefined);
+          if (props.disabled || props.isDisabled || props.loading) {
+            disabledHint = true;
           }
         }
-      } else if (key === '__vueParentComponent' || key === '__vnode') {
+      } else if (key === '_vei') {
+        // Vue 3 production runtime-dom event invokers (el._vei.onClick, el._vei.onDblclick, etc.)
+        const vei = (el as any)._vei;
+        if (vei && typeof vei === 'object') {
+          if (vei.onClick?.value || vei.onMousedown?.value || vei.onChange?.value) {
+            triggerSet.add('click');
+            source = source ?? 'vue';
+          }
+          if (vei.onDblclick?.value) {
+            triggerSet.add('dblclick');
+            source = source ?? 'vue';
+          }
+          if (vei.onContextmenu?.value) {
+            triggerSet.add('rightclick');
+            source = source ?? 'vue';
+          }
+          if ((vei.onMouseenter?.value || vei.onMouseover?.value) && !triggerSet.has('click')) {
+            triggerSet.add('hover');
+            source = source ?? 'vue';
+          }
+          if (vei.onDragstart?.value) {
+            triggerSet.add('drag');
+            source = source ?? 'vue';
+          }
+        }
+      } else if (key === '__vueParentComponent' || key === '__vnode' || key === '__vue__') {
         const vnode = (el as any).__vnode ?? (el as any).__vueParentComponent?.vnode;
         const props = vnode?.props;
-        if (props && (typeof props.onClick === 'function' || typeof props.onChange === 'function')) {
-          return {
-            source: 'vue',
-            labelHint: typeof props.label === 'string' ? props.label : undefined,
-            disabledHint: Boolean(props.disabled),
-          };
+        if (props && typeof props === 'object') {
+          if (typeof props.onClick === 'function' || typeof props.onChange === 'function') {
+            triggerSet.add('click');
+            source = source ?? 'vue';
+          }
+          if (typeof props.onDblclick === 'function') {
+            triggerSet.add('dblclick');
+            source = source ?? 'vue';
+          }
+          if (typeof props.onContextmenu === 'function') {
+            triggerSet.add('rightclick');
+            source = source ?? 'vue';
+          }
+          if (typeof props.label === 'string') labelHint = labelHint ?? props.label;
+          if (props.disabled) disabledHint = true;
+        }
+        const vue2Events = (el as any).__vue__?._events ?? (el as any).__vue__?.$listeners;
+        if (vue2Events && typeof vue2Events === 'object') {
+          if (vue2Events.click) {
+            triggerSet.add('click');
+            source = source ?? 'vue';
+          }
+          if (vue2Events.dblclick || vue2Events['row-dblclick']) {
+            triggerSet.add('dblclick');
+            source = source ?? 'vue';
+          }
         }
       }
     }
 
+    const htmlEl = el as HTMLElement;
     if (
-      typeof (el as HTMLElement).onclick === 'function' ||
+      typeof htmlEl.onclick === 'function' ||
       el.hasAttribute('onclick') ||
       el.hasAttribute('@click') ||
       el.hasAttribute('ng-click')
     ) {
-      return { source: 'listener' };
+      triggerSet.add('click');
+      source = source ?? 'listener';
+    }
+    if (
+      typeof htmlEl.ondblclick === 'function' ||
+      el.hasAttribute('ondblclick') ||
+      el.hasAttribute('@dblclick') ||
+      el.hasAttribute('v-on:dblclick') ||
+      el.hasAttribute('(dblclick)') ||
+      el.hasAttribute('ng-dblclick')
+    ) {
+      triggerSet.add('dblclick');
+      source = source ?? 'listener';
+    }
+    if (typeof htmlEl.oncontextmenu === 'function' || el.hasAttribute('oncontextmenu')) {
+      triggerSet.add('rightclick');
+      source = source ?? 'listener';
+    }
+    if (el.getAttribute('draggable') === 'true') {
+      triggerSet.add('drag');
+      source = source ?? 'listener';
     }
 
-    return {};
+    // Check native addEventListener WeakMap registry
+    const nativeListeners = window.__bpListenerMap?.get(el);
+    if (nativeListeners) {
+      if (nativeListeners.has('click')) {
+        triggerSet.add('click');
+        source = source ?? 'listener';
+      }
+      if (nativeListeners.has('dblclick')) {
+        triggerSet.add('dblclick');
+        source = source ?? 'listener';
+      }
+      if (nativeListeners.has('contextmenu')) {
+        triggerSet.add('rightclick');
+        source = source ?? 'listener';
+      }
+      if (nativeListeners.has('dragstart')) {
+        triggerSet.add('drag');
+        source = source ?? 'listener';
+      }
+      if (
+        (nativeListeners.has('mouseenter') || nativeListeners.has('mouseover')) &&
+        !triggerSet.has('click') &&
+        !triggerSet.has('dblclick')
+      ) {
+        triggerSet.add('hover');
+        source = source ?? 'listener';
+      }
+    }
+
+    // Check explicit tooltip/title UX hint (e.g. title="双击进入详情" / "Double click to open")
+    const titleAttr = el.getAttribute('title') || '';
+    if (titleAttr && /(double[- ]?click|双击)/i.test(titleAttr)) {
+      triggerSet.add('dblclick');
+      source = source ?? 'listener';
+    }
+
+    return {
+      source,
+      triggers: Array.from(triggerSet),
+      labelHint,
+      disabledHint,
+    };
+  }
+
+  /**
+   * Checks whether a row/listitem inherits delegated dblclick/contextmenu from its enclosing
+   * semantic table/list container (stopping strictly before root app mounts like #root/#app/body).
+   */
+  private inspectDelegatedRowTriggers(
+    el: Element,
+    inferredRole: string
+  ): Array<'dblclick' | 'rightclick'> {
+    if (
+      inferredRole !== 'row' &&
+      inferredRole !== 'treeitem' &&
+      inferredRole !== 'listitem' &&
+      inferredRole !== 'option'
+    ) {
+      return [];
+    }
+    const inherited: Array<'dblclick' | 'rightclick'> = [];
+    let anc = el.parentElement;
+    for (let hop = 0; hop < 3 && anc; hop++, anc = anc.parentElement) {
+      const aTag = anc.tagName;
+      if (aTag === 'BODY' || aTag === 'HTML') break;
+      const aId = anc.id?.toLowerCase() ?? '';
+      if (aId === 'root' || aId === 'app' || aId === '__next' || aId === '__nuxt') break;
+
+      const isTableOrListContainer =
+        aTag === 'TBODY' ||
+        aTag === 'TABLE' ||
+        aTag === 'UL' ||
+        aTag === 'OL' ||
+        anc.getAttribute('role') === 'grid' ||
+        anc.getAttribute('role') === 'tree' ||
+        anc.getAttribute('role') === 'listbox';
+
+      if (isTableOrListContainer) {
+        const ancFw = this.inspectFrameworkBinding(anc);
+        if (ancFw.triggers.includes('dblclick') && !inherited.includes('dblclick')) {
+          inherited.push('dblclick');
+        }
+        if (ancFw.triggers.includes('rightclick') && !inherited.includes('rightclick')) {
+          inherited.push('rightclick');
+        }
+      }
+    }
+    return inherited;
   }
 
   private inferDefaultRole(el: Element, tag: string, inputType?: string): string {
@@ -445,13 +687,16 @@ class BrowserPilotInPageRuntime {
 
     const samplePoints = [
       { x: cx, y: cy },
+      { x: visLeft + Math.min(96, (visRight - visLeft) * 0.14), y: cy },
       { x: visLeft + insetX, y: visTop + insetY },
       { x: visRight - insetX, y: visTop + insetY },
       { x: visLeft + insetX, y: visBottom - insetY },
       { x: visRight - insetX, y: visBottom - insetY },
     ];
 
+    const isContainerEl = !NATIVE_INTERACTIVE_TAGS.has(el.tagName);
     let blockerEl: Element | null = null;
+    let fallbackValidPt: { x: number; y: number } | undefined;
 
     for (const pt of samplePoints) {
       const localX = pt.x - frameOffset.x;
@@ -468,10 +713,24 @@ class BrowserPilotInPageRuntime {
             continue;
           }
         }
+
+        const roundedPt = { x: Math.round(pt.x * 10) / 10, y: Math.round(pt.y * 10) / 10 };
+
+        // If el is a row/card/container, avoid aiming at nested buttons/checkboxes/links when a clean cell surface exists!
+        if (isContainerEl && hit !== el && el.contains(hit)) {
+          const nestedInteractive = hit.closest(
+            'button, a[href], input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]'
+          );
+          if (nestedInteractive && nestedInteractive !== el && el.contains(nestedInteractive)) {
+            fallbackValidPt = fallbackValidPt ?? roundedPt;
+            continue;
+          }
+        }
+
         return {
           inViewport: true,
           occluded: false,
-          safePoint: { x: Math.round(pt.x * 10) / 10, y: Math.round(pt.y * 10) / 10 },
+          safePoint: roundedPt,
         };
       }
 
@@ -485,6 +744,14 @@ class BrowserPilotInPageRuntime {
       }
 
       if (!blockerEl) blockerEl = hit;
+    }
+
+    if (fallbackValidPt) {
+      return {
+        inViewport: true,
+        occluded: false,
+        safePoint: fallbackValidPt,
+      };
     }
 
     let occludedByBpId: number | undefined;
@@ -544,6 +811,8 @@ class BrowserPilotInPageRuntime {
         const explicitRole = el.getAttribute('role')?.trim().toLowerCase() || undefined;
         const inferredRole = explicitRole ?? this.inferDefaultRole(el, tag, inputType);
         const fw = this.inspectFrameworkBinding(el);
+        const delegatedTriggers = this.inspectDelegatedRowTriggers(el, inferredRole);
+        const allTriggers = Array.from(new Set([...fw.triggers, ...delegatedTriggers]));
         const isContentEditable =
           (el as HTMLElement).isContentEditable &&
           (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '');
@@ -565,9 +834,9 @@ class BrowserPilotInPageRuntime {
           interactive = true;
           interactiveSource = 'editable';
         }
-        if (!interactive && fw.source) {
+        if (!interactive && (fw.source || delegatedTriggers.length > 0)) {
           interactive = true;
-          interactiveSource = fw.source;
+          interactiveSource = fw.source ?? 'listener';
         }
 
         const rawRect = el.getBoundingClientRect();
@@ -578,16 +847,18 @@ class BrowserPilotInPageRuntime {
           height: Math.round(rawRect.height * 10) / 10,
         };
 
+        const isRowLike = inferredRole === 'row' || inferredRole === 'treeitem' || inferredRole === 'listitem';
         if (
           !interactive &&
           style?.cursor === 'pointer' &&
           rect.width >= 8 &&
           rect.height >= 8 &&
-          rect.width <= 700 &&
+          rect.width <= (isRowLike ? vw + 40 : 700) &&
           rect.height <= 180
         ) {
-          // Only mark leaf-ish pointer elements to avoid marking giant card wrappers unnecessarily
-          const hasInteractiveChild = el.querySelector('button, a, input, select, textarea, [role="button"]');
+          const hasInteractiveChild = isRowLike
+            ? false
+            : Boolean(el.querySelector('button, a, input, select, textarea, [role="button"]'));
           if (!hasInteractiveChild) {
             interactive = true;
             interactiveSource = 'cursor';
@@ -733,6 +1004,7 @@ class BrowserPilotInPageRuntime {
             description: el.getAttribute('aria-description') ?? undefined,
             interactive,
             interactiveSource,
+            ...(allTriggers.length > 0 ? { triggers: allTriggers } : {}),
             rect,
             safePoint: hit.safePoint,
             inViewport: hit.inViewport,

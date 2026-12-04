@@ -3,7 +3,12 @@ import path from 'node:path';
 import type { CdpMultiplexer, CdpSession } from '../cdp/multiplexer.js';
 import { INPAGE_BUNDLE_SOURCE } from '../inpage/generated-bundle.js';
 import type { InPageScanPayload, RawProbedNode } from '../inpage/runtime.js';
-import type { SemanticNode, SnapshotOptions, SnapshotResult } from '../protocol/snapshot.js';
+import type {
+  ActionTrigger,
+  SemanticNode,
+  SnapshotOptions,
+  SnapshotResult,
+} from '../protocol/snapshot.js';
 import { computeSnapshotDelta, formatSnapshotText } from './differ.js';
 
 interface CdpDomSnapshotNode {
@@ -61,7 +66,7 @@ export class PerceptionEngine {
     if (!INPAGE_BUNDLE_SOURCE) return;
     const check = await pageSession
       .send<{ result?: { value?: boolean } }>('Runtime.evaluate', {
-        expression: `window.__bp?.runtimeVersion === '0.5.3'`,
+        expression: `window.__bp?.runtimeVersion === '0.6.0'`,
         returnByValue: true,
       })
       .catch(() => ({ result: { value: false } }));
@@ -121,9 +126,9 @@ export class PerceptionEngine {
       }
     }
 
-    // Step 2: Parallel CDP DOMSnapshot & Accessibility.getFullAXTree (skipped on Firefox BiDi to save 20ms!)
-    const [domSnapRes, axTreeRes] = mux.isBiDi
-      ? [null, { nodes: [] }]
+    // Step 2: Parallel CDP DOMSnapshot, AXTree & C++ DOMDebugger.getEventListeners (skipped on Firefox BiDi!)
+    const [domSnapRes, axTreeRes, cdpListenersMap] = mux.isBiDi
+      ? [null, { nodes: [] }, new Map<number, Set<ActionTrigger>>()]
       : await Promise.all([
           pageSession
             .send<any>('DOMSnapshot.captureSnapshot', {
@@ -133,16 +138,67 @@ export class PerceptionEngine {
             })
             .catch(() => null),
           pageSession.send<{ nodes?: any[] }>('Accessibility.getFullAXTree').catch(() => ({ nodes: [] })),
+          this.collectCdpSubtreeListeners(pageSession),
         ]);
 
-    // Map data-bp-id -> { backendNodeId, paintOrder, frameId } from DOMSnapshot
+    // Map data-bp-id -> { backendNodeId, paintOrder, frameId } & propagate TBODY/TABLE delegated dblclick!
     const bpIdToCdp = new Map<number, CdpDomSnapshotNode>();
+    const delegatedRowBackendIds = new Map<number, Set<ActionTrigger>>();
     if (domSnapRes && Array.isArray(domSnapRes.documents) && Array.isArray(domSnapRes.strings)) {
       const strs: string[] = domSnapRes.strings;
+      const rootAppIds = new Set(['root', 'app', '__next', '__nuxt']);
+
       for (const doc of domSnapRes.documents) {
         const frameId = strs[doc.frameId] ?? 'main';
         const backendIds: number[] = doc.nodes?.backendNodeId ?? [];
+        const nodeNames: number[] = doc.nodes?.nodeName ?? [];
+        const parentIndices: number[] = doc.nodes?.parentIndex ?? [];
         const attrsList: number[][] = doc.nodes?.attributes ?? [];
+
+        // Remove synthetic root-level framework delegation (BODY/HTML/#root/#app) from cdpListenersMap
+        for (let idx = 0; idx < backendIds.length; idx++) {
+          const bId = backendIds[idx];
+          if (!bId || !cdpListenersMap.has(bId)) continue;
+          const nName = (strs[nodeNames[idx]] ?? '').toUpperCase();
+          if (nName === 'BODY' || nName === 'HTML' || nName === '#DOCUMENT') {
+            cdpListenersMap.delete(bId);
+            continue;
+          }
+          const fa = attrsList[idx] ?? [];
+          for (let a = 0; a < fa.length; a += 2) {
+            if (strs[fa[a]] === 'id' && rootAppIds.has((strs[fa[a + 1]] ?? '').toLowerCase())) {
+              cdpListenersMap.delete(bId);
+              break;
+            }
+          }
+        }
+
+        // Propagate TBODY / TABLE / UL / OL delegated dblclick/rightclick down to child TR / LI nodes
+        for (let idx = 0; idx < backendIds.length; idx++) {
+          const nName = (strs[nodeNames[idx]] ?? '').toUpperCase();
+          if (nName !== 'TR' && nName !== 'LI') continue;
+          const rowBackendId = backendIds[idx];
+          if (!rowBackendId) continue;
+
+          let pIdx = parentIndices[idx];
+          for (let hop = 0; hop < 3 && typeof pIdx === 'number' && pIdx >= 0; hop++) {
+            const pName = (strs[nodeNames[pIdx]] ?? '').toUpperCase();
+            if (pName === 'BODY' || pName === 'HTML') break;
+            if (pName === 'TBODY' || pName === 'TABLE' || pName === 'UL' || pName === 'OL') {
+              const pTriggers = cdpListenersMap.get(backendIds[pIdx]);
+              if (pTriggers && (pTriggers.has('dblclick') || pTriggers.has('rightclick'))) {
+                let set = delegatedRowBackendIds.get(rowBackendId);
+                if (!set) {
+                  set = new Set<ActionTrigger>();
+                  delegatedRowBackendIds.set(rowBackendId, set);
+                }
+                if (pTriggers.has('dblclick')) set.add('dblclick');
+                if (pTriggers.has('rightclick')) set.add('rightclick');
+              }
+            }
+            pIdx = parentIndices[pIdx];
+          }
+        }
 
         // Build nodeIndex -> paintOrder lookup from doc.layout
         const nodeIdxToPaint = new Map<number, number>();
@@ -246,6 +302,22 @@ export class PerceptionEngine {
         }
       }
 
+      const mergedTriggerSet = new Set<ActionTrigger>(raw.triggers ?? []);
+      if (backendNodeId > 0) {
+        const directCdpTriggers = cdpListenersMap.get(backendNodeId);
+        if (directCdpTriggers) {
+          for (const t of directCdpTriggers) mergedTriggerSet.add(t);
+        }
+        const inheritedCdpTriggers = delegatedRowBackendIds.get(backendNodeId);
+        if (inheritedCdpTriggers) {
+          for (const t of inheritedCdpTriggers) mergedTriggerSet.add(t);
+        }
+      }
+      const finalTriggers = Array.from(mergedTriggerSet);
+      const finalInteractive = raw.interactive || finalTriggers.length > 0;
+      const finalInteractiveSource =
+        raw.interactiveSource ?? (finalTriggers.length > 0 ? 'listener' : undefined);
+
       const occludedByRef = raw.occludedByBpId ? bpIdToRefLocal.get(raw.occludedByBpId) : undefined;
       const occludedBy = occludedByRef
         ? `${occludedByRef}${raw.occludedByDesc ? ` (${raw.occludedByDesc})` : ''}`
@@ -256,6 +328,7 @@ export class PerceptionEngine {
         finalName,
         finalValue ?? '',
         JSON.stringify(states),
+        finalTriggers.join(','),
         raw.occluded ? 'occ' : 'vis',
       ].join('|');
 
@@ -278,8 +351,9 @@ export class PerceptionEngine {
         value: finalValue,
         placeholder: raw.placeholder,
         description: raw.description ?? axMeta?.description,
-        interactive: raw.interactive,
-        interactiveSource: raw.interactiveSource,
+        interactive: finalInteractive,
+        interactiveSource: finalInteractiveSource,
+        ...(finalTriggers.length > 0 ? { triggers: finalTriggers } : {}),
         box: raw.rect,
         safePoint: raw.safePoint,
         inViewport: raw.inViewport,
@@ -371,6 +445,69 @@ export class PerceptionEngine {
       ...partialResult,
       formatted: formatSnapshotText(partialResult, options),
     };
+  }
+
+  /**
+   * Queries Blink's C++ event listener registry for the entire DOM subtree in 1 single RPC (~1.5ms),
+   * discovering pre-existing addEventListener('dblclick' | 'contextmenu' | 'dragstart') bindings
+   * even when attaching to already-open tabs via `bp attach --chrome`!
+   */
+  private async collectCdpSubtreeListeners(
+    pageSession: CdpSession
+  ): Promise<Map<number, Set<ActionTrigger>>> {
+    const out = new Map<number, Set<ActionTrigger>>();
+    const objectGroup = 'bp-ev-probe';
+    try {
+      const rootEval = await pageSession.send<{ result?: { objectId?: string } }>('Runtime.evaluate', {
+        expression: 'document.body || document.documentElement',
+        objectGroup,
+      });
+      const objectId = rootEval.result?.objectId;
+      if (!objectId) return out;
+
+      const res = await pageSession.send<{
+        listeners?: Array<{ type: string; backendNodeId?: number }>;
+      }>('DOMDebugger.getEventListeners', {
+        objectId,
+        depth: -1,
+        pierce: true,
+      });
+
+      for (const l of res.listeners ?? []) {
+        const bId = l.backendNodeId;
+        if (!bId) continue;
+        let mapped: ActionTrigger | undefined;
+        switch (l.type) {
+          case 'dblclick':
+            mapped = 'dblclick';
+            break;
+          case 'click':
+            mapped = 'click';
+            break;
+          case 'contextmenu':
+            mapped = 'rightclick';
+            break;
+          case 'dragstart':
+            mapped = 'drag';
+            break;
+        }
+        if (mapped) {
+          let set = out.get(bId);
+          if (!set) {
+            set = new Set<ActionTrigger>();
+            out.set(bId, set);
+          }
+          set.add(mapped);
+        }
+      }
+    } catch {
+      // Ignore if DOMDebugger domain unavailable
+    } finally {
+      await pageSession
+        .send('Runtime.releaseObjectGroup', { objectGroup })
+        .catch(() => {});
+    }
+    return out;
   }
 
   /**

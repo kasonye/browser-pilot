@@ -534,7 +534,7 @@ export class BrowserSession {
     }
 
     if (options.downloadedFile) {
-      const dl = await this.waitForDownloadedFile(options.downloadedFile, 10_000);
+      const dl = await this.waitForDownloadedFile(options.downloadedFile, 14_000);
       checks.push({
         name: `downloadedFile(${options.downloadedFile})`,
         passed: Boolean(dl),

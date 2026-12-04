@@ -798,7 +798,25 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
         this.lastMousePos = { x, y };
         const btnCode = p.button === 'right' ? 2 : p.button === 'middle' ? 1 : 0;
 
-        if (p.type === 'mouseMoved') {
+        if (p.type === 'dblclick') {
+          await this.callBiDi('input.performActions', {
+            context: ctx,
+            actions: [
+              {
+                type: 'pointer',
+                id: 'bp-mouse',
+                parameters: { pointerType: 'mouse' },
+                actions: [
+                  { type: 'pointerMove', x, y, duration: 0 },
+                  { type: 'pointerDown', button: btnCode },
+                  { type: 'pointerUp', button: btnCode },
+                  { type: 'pointerDown', button: btnCode },
+                  { type: 'pointerUp', button: btnCode },
+                ],
+              },
+            ],
+          });
+        } else if (p.type === 'mouseMoved') {
           await this.callBiDi('input.performActions', {
             context: ctx,
             actions: [

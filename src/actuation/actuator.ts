@@ -442,6 +442,15 @@ export class ActionActuator {
             });
             await sleepMs(timings.preClickPauseMs);
           } else {
+            // Auto-upgrade 'click' -> 'dblclick' on Turn #1 when target only binds a dblclick listener!
+            const isDblClickOnly =
+              cmd.op === 'click' &&
+              Boolean(binding.node.triggers?.includes('dblclick')) &&
+              !binding.node.triggers?.includes('click');
+            if (isDblClickOnly) {
+              cmd = { ...cmd, op: 'dblclick' };
+            }
+
             const button = cmd.op === 'rightclick' ? 'right' : 'left';
             const clickCount = cmd.op === 'dblclick' ? 2 : 1;
             const sc = await this.clickTarget(
@@ -1032,7 +1041,24 @@ export class ActionActuator {
       });
     }
 
+    if (this.mux.isBiDi && clickCount === 2) {
+      await pageSession.send('Input.dispatchMouseEvent', {
+        type: 'dblclick',
+        x: pt.x,
+        y: pt.y,
+        button,
+        clickCount: 2,
+      });
+      return pt.scrolled;
+    }
+
     for (let c = 1; c <= clickCount; c++) {
+      if (c > 1) {
+        await sleepMs(timings.pressHoldMs > 0 ? 40 : 0);
+        if (showHud && hudLabel) {
+          void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click');
+        }
+      }
       await pageSession.send('Input.dispatchMouseEvent', {
         type: 'mousePressed',
         x: pt.x,
