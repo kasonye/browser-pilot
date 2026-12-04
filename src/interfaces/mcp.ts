@@ -409,7 +409,7 @@ async function handleJsonRpcMessage(msg: any): Promise<void> {
           result: {
             protocolVersion: clientProto,
             capabilities: { tools: {} },
-            serverInfo: { name: 'browser-pilot', version: '0.5.1' },
+            serverInfo: { name: 'browser-pilot', version: '0.5.2' },
           },
         });
         return;

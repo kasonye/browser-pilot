@@ -1,6 +1,6 @@
 {
   "name": "browser-pilot",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Ultra-fast, high-accuracy Dual-Engine (Chromium CDP + Firefox WebDriver BiDi) interactive browser QA engine for AI agents",
   "license": "MIT",
   "repository": {

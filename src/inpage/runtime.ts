@@ -1243,7 +1243,7 @@ class BrowserPilotInPageRuntime {
         await sleep(Math.min(75, charDelayMs * 2));
       }
 
-      const maxVisualTicks = 18;
+      const maxVisualTicks = 48;
       const chunkSize = Math.max(1, Math.ceil(value.length / maxVisualTicks));
 
       for (let pos = chunkSize; ; pos = Math.min(value.length, pos + chunkSize)) {
@@ -1306,7 +1306,7 @@ class BrowserPilotInPageRuntime {
       const htmlEl = el as HTMLElement;
       htmlEl.focus();
       const initialPreviousValue = htmlEl.innerText;
-      const maxVisualTicks = 18;
+      const maxVisualTicks = 48;
       const chunkSize = Math.max(1, Math.ceil(value.length / maxVisualTicks));
 
       for (let pos = chunkSize; ; pos = Math.min(value.length, pos + chunkSize)) {
@@ -1509,30 +1509,70 @@ class BrowserPilotInPageRuntime {
   }
 
   private hudFadeTimer?: number;
+  private hudMoveAnimId?: number;
+  private lastHudPos?: { x: number; y: number };
 
   /**
-   * Renders a natural OS-style Pointer Mouse Cursor SVG, gentle blue click wave,
-   * soft focus ring, and unobtrusive bottom-right step pill in headed mode.
+   * Resolves the visual bounding box of the actual fillable input/select control
+   * (e.g. forwarding from <label for="..."> to its associated <input>) so the mouse
+   * pointer visibly glides into and clicks the input field itself!
    */
-  public showActionHud(
-    x: number,
-    y: number,
-    stepLabel: string,
-    targetBox?: { x: number; y: number; width: number; height: number },
-    phase: 'move' | 'click' | 'type' = 'click',
-    glideMs = 210
-  ): void {
+  public resolveFillTargetBox(
+    bpId: number
+  ): { x: number; y: number; rect: { x: number; y: number; width: number; height: number }; isNativeSelect: boolean } | null {
+    let el = this.getElementById(bpId);
+    if (!el) return null;
+    if (el instanceof HTMLLabelElement && el.control) {
+      el = el.control;
+    } else if (
+      !(el instanceof HTMLInputElement) &&
+      !(el instanceof HTMLTextAreaElement) &&
+      !(el instanceof HTMLSelectElement) &&
+      !(el as HTMLElement).isContentEditable
+    ) {
+      const nested = el.querySelector('input:not([type="hidden"]), textarea, select');
+      if (nested) el = nested;
+    }
+    const r = el.getBoundingClientRect();
+    const rect = {
+      x: Math.round(r.left * 10) / 10,
+      y: Math.round(r.top * 10) / 10,
+      width: Math.round(r.width * 10) / 10,
+      height: Math.round(r.height * 10) / 10,
+    };
+    const isTextLike =
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      (el as HTMLElement).isContentEditable;
+    // Humans click slightly left-of-center inside text inputs, and center on selects/buttons
+    const clickX = isTextLike
+      ? rect.x + Math.min(42, Math.max(14, rect.width * 0.28))
+      : rect.x + rect.width / 2;
+    const clickY = rect.y + rect.height / 2;
+    return {
+      x: Math.round(clickX),
+      y: Math.round(clickY),
+      rect,
+      isNativeSelect: el instanceof HTMLSelectElement,
+    };
+  }
+
+  private ensureHudRoot(): HTMLElement {
     let root = document.getElementById(HUD_ROOT_ID);
     if (!root) {
       root = document.createElement('div');
       root.id = HUD_ROOT_ID;
       root.style.cssText =
-        'position:fixed;inset:0;pointer-events:none;z-index:2147483646;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;';
+        'position:fixed;inset:0;pointer-events:none;z-index:2147483646;overflow:hidden;visibility:visible;font-family:system-ui,-apple-system,sans-serif;transition:opacity 240ms ease;';
       const styleTag = document.createElement('style');
       styleTag.textContent = `
         @keyframes __bp_ripple_anim {
-          0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.85; }
-          100% { transform: translate(-50%, -50%) scale(2.2); opacity: 0; }
+          0% { transform: translate(-50%, -50%) scale(0.3); opacity: 0.9; }
+          100% { transform: translate(-50%, -50%) scale(2.35); opacity: 0; }
+        }
+        @keyframes __bp_trail_fade {
+          0% { transform: translate(-50%, -50%) scale(1); opacity: 0.42; }
+          100% { transform: translate(-50%, -50%) scale(0.25); opacity: 0; }
         }
       `;
       root.appendChild(styleTag);
@@ -1540,51 +1580,176 @@ class BrowserPilotInPageRuntime {
       const cursor = document.createElement('div');
       cursor.id = '__bp_hud_cursor__';
       cursor.style.cssText =
-        'position:fixed;left:0;top:0;width:26px;height:26px;margin:-2px 0 0 -2px;will-change:transform;z-index:5;';
+        'position:fixed;left:0;top:0;width:28px;height:28px;margin:-2px 0 0 -2px;will-change:transform;z-index:6;';
 
       const cursorInner = document.createElement('div');
       cursorInner.id = '__bp_hud_cursor_inner__';
       cursorInner.style.cssText =
-        'width:26px;height:26px;transform-origin:2px 2px;transition:transform 90ms ease-out;';
-      cursorInner.innerHTML = `<svg width="26" height="26" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg" style="filter:drop-shadow(0 2px 4px rgba(15,23,42,0.34));"><path d="M2.4 2.1L9.6 21.8C9.95 22.7 11.2 22.75 11.62 21.88L14.55 15.85L20.68 13.02C21.55 12.62 21.52 11.37 20.63 11.01L2.4 2.1Z" fill="#1e293b" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/></svg>`;
+        'width:28px;height:28px;transform-origin:3px 2px;transition:transform 85ms ease-out;';
+      cursorInner.innerHTML = `<svg width="28" height="28" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg" style="filter:drop-shadow(0 2px 5px rgba(15,23,42,0.38));"><path d="M2.4 2.1L9.6 21.8C9.95 22.7 11.2 22.75 11.62 21.88L14.55 15.85L20.68 13.02C21.55 12.62 21.52 11.37 20.63 11.01L2.4 2.1Z" fill="#1e293b" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/></svg>`;
       cursor.appendChild(cursorInner);
       root.appendChild(cursor);
 
       const focusRing = document.createElement('div');
       focusRing.id = '__bp_hud_focus_ring__';
       focusRing.style.cssText =
-        'position:fixed;display:none;border:2px solid rgba(59,130,246,0.72);border-radius:5px;background:rgba(59,130,246,0.05);box-shadow:0 0 0 3px rgba(59,130,246,0.14);transition:all 160ms cubic-bezier(0.22,1,0.36,1);z-index:2;';
+        'position:fixed;display:none;border:2px solid rgba(59,130,246,0.78);border-radius:5px;background:rgba(59,130,246,0.05);box-shadow:0 0 0 3px rgba(59,130,246,0.16);transition:left 150ms ease,top 150ms ease,width 150ms ease,height 150ms ease,opacity 180ms ease;z-index:2;';
       root.appendChild(focusRing);
 
       const pill = document.createElement('div');
       pill.id = '__bp_hud_pill__';
       pill.style.cssText =
-        'position:fixed;right:14px;bottom:14px;padding:5px 12px;border-radius:999px;background:rgba(15,23,42,0.82);color:#f8fafc;font-size:12px;font-weight:500;letter-spacing:0.1px;box-shadow:0 4px 12px rgba(0,0,0,0.22);backdrop-filter:blur(6px);transition:opacity 240ms ease;z-index:4;';
+        'position:fixed;right:14px;bottom:14px;padding:6px 13px;border-radius:999px;background:rgba(15,23,42,0.85);color:#f8fafc;font-size:12px;font-weight:500;letter-spacing:0.1px;box-shadow:0 4px 12px rgba(0,0,0,0.25);backdrop-filter:blur(6px);z-index:5;';
       root.appendChild(pill);
 
       (document.body ?? document.documentElement)?.appendChild(root);
     }
-
-    root.style.display = 'block';
+    root.style.visibility = 'visible';
     root.style.opacity = '1';
+    if (this.hudFadeTimer) clearTimeout(this.hudFadeTimer);
+    this.hudFadeTimer = window.setTimeout(() => {
+      const r = document.getElementById(HUD_ROOT_ID);
+      if (r) r.style.opacity = '0.4';
+      const fr = document.getElementById('__bp_hud_focus_ring__');
+      if (fr) fr.style.opacity = '0';
+    }, 3200);
+    return root;
+  }
 
+  /**
+   * 60fps/120fps requestAnimationFrame Quadratic-Bezier Human Hand Trajectory Animator:
+   * Moves the SVG pointer smoothly along a slight natural forearm arc from (fromX, fromY)
+   * to (toX, toY) with minimum-jerk ease-in-out velocity and a subtle fading motion trail,
+   * completely eliminating CSS transition skips and sudden cursor jumps!
+   */
+  public animateCursorTrajectory(
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+    durationMs: number,
+    stepLabel: string,
+    targetBox?: { x: number; y: number; width: number; height: number }
+  ): Promise<void> {
+    const root = this.ensureHudRoot();
+    const cursor = document.getElementById('__bp_hud_cursor__');
+    const pill = document.getElementById('__bp_hud_pill__');
+    if (pill && stepLabel) {
+      pill.textContent = `Browser-Pilot · ${stepLabel}`;
+    }
+
+    const startX = this.lastHudPos?.x ?? fromX;
+    const startY = this.lastHudPos?.y ?? fromY;
+    const dx = toX - startX;
+    const dy = toY - startY;
+    const dist = Math.hypot(dx, dy);
+
+    if (!cursor || durationMs <= 0 || dist < 3) {
+      if (cursor) {
+        cursor.style.transition = 'none';
+        cursor.style.transform = `translate3d(${Math.round(toX)}px, ${Math.round(toY)}px, 0)`;
+      }
+      this.lastHudPos = { x: toX, y: toY };
+      return Promise.resolve();
+    }
+
+    if (this.hudMoveAnimId) {
+      cancelAnimationFrame(this.hudMoveAnimId);
+      this.hudMoveAnimId = undefined;
+    }
+
+    // Gentle perpendicular control point simulating natural human wrist/forearm arc
+    const arcMag = Math.min(42, dist * 0.09);
+    const arcDir = startX <= toX ? -1 : 1;
+    const normX = dist > 0 ? -dy / dist : 0;
+    const normY = dist > 0 ? dx / dist : 0;
+    const ctrlX = (startX + toX) / 2 + normX * arcMag * arcDir;
+    const ctrlY = (startY + toY) / 2 + normY * arcMag * arcDir;
+
+    cursor.style.transition = 'none';
+    cursor.style.transform = `translate3d(${startX.toFixed(1)}px, ${startY.toFixed(1)}px, 0)`;
+
+    const tStart = performance.now();
+    let lastTrailTs = 0;
+
+    return new Promise<void>((resolve) => {
+      const step = (now: number) => {
+        const rawT = Math.min(1, (now - tStart) / durationMs);
+        // Smooth minimum-jerk ease-in-out cubic: gentle start, smooth cruise, soft precision landing
+        const ease =
+          rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+
+        const inv = 1 - ease;
+        const curX = inv * inv * startX + 2 * inv * ease * ctrlX + ease * ease * toX;
+        const curY = inv * inv * startY + 2 * inv * ease * ctrlY + ease * ease * toY;
+
+        cursor.style.transform = `translate3d(${curX.toFixed(1)}px, ${curY.toFixed(1)}px, 0)`;
+        this.lastHudPos = { x: curX, y: curY };
+
+        // Subtle fading comet trail dots while cruising across larger distances
+        if (dist > 48 && rawT > 0.08 && rawT < 0.9 && now - lastTrailTs >= 26) {
+          lastTrailTs = now;
+          const dot = document.createElement('div');
+          dot.style.cssText = `position:fixed;left:${Math.round(curX)}px;top:${Math.round(curY)}px;width:6px;height:6px;border-radius:50%;background:rgba(59,130,246,0.55);animation:__bp_trail_fade 240ms ease-out forwards;z-index:4;`;
+          root.appendChild(dot);
+          setTimeout(() => dot.remove(), 250);
+        }
+
+        if (rawT < 1) {
+          this.hudMoveAnimId = requestAnimationFrame(step);
+        } else {
+          this.hudMoveAnimId = undefined;
+          this.lastHudPos = { x: toX, y: toY };
+          if (targetBox && targetBox.width > 0 && targetBox.height > 0) {
+            const focusRing = document.getElementById('__bp_hud_focus_ring__');
+            if (focusRing) {
+              focusRing.style.display = 'block';
+              focusRing.style.opacity = '1';
+              focusRing.style.left = `${targetBox.x - 2}px`;
+              focusRing.style.top = `${targetBox.y - 2}px`;
+              focusRing.style.width = `${targetBox.width + 4}px`;
+              focusRing.style.height = `${targetBox.height + 4}px`;
+            }
+          }
+          resolve();
+        }
+      };
+
+      this.hudMoveAnimId = requestAnimationFrame(step);
+    });
+  }
+
+  /**
+   * Renders click-press dip, soft blue click ripple, focus ring, and step status pill.
+   */
+  public showActionHud(
+    x: number,
+    y: number,
+    stepLabel: string,
+    targetBox?: { x: number; y: number; width: number; height: number },
+    phase: 'move' | 'click' | 'type' = 'click',
+    _glideMs = 210
+  ): void {
+    const root = this.ensureHudRoot();
     const cursor = document.getElementById('__bp_hud_cursor__');
     const cursorInner = document.getElementById('__bp_hud_cursor_inner__');
+
     if (cursor && x > 0 && y > 0) {
-      cursor.style.transition = `transform ${Math.max(40, glideMs)}ms cubic-bezier(0.22, 1, 0.36, 1)`;
-      cursor.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+      cursor.style.transition = 'none';
+      cursor.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+      this.lastHudPos = { x, y };
 
       if (phase === 'click') {
         if (cursorInner) {
-          cursorInner.style.transform = 'scale(0.84)';
+          cursorInner.style.transform = 'scale(0.82)';
           setTimeout(() => {
             cursorInner.style.transform = 'scale(1)';
-          }, 95);
+          }, 110);
         }
         const ripple = document.createElement('div');
-        ripple.style.cssText = `position:fixed;left:${Math.round(x)}px;top:${Math.round(y)}px;width:22px;height:22px;border-radius:50%;border:2px solid rgba(37,99,235,0.72);background:rgba(59,130,246,0.14);animation:__bp_ripple_anim 380ms ease-out forwards;z-index:3;`;
+        ripple.style.cssText = `position:fixed;left:${Math.round(x)}px;top:${Math.round(y)}px;width:24px;height:24px;border-radius:50%;border:2px solid rgba(37,99,235,0.78);background:rgba(59,130,246,0.16);animation:__bp_ripple_anim 420ms ease-out forwards;z-index:4;`;
         root.appendChild(ripple);
-        setTimeout(() => ripple.remove(), 400);
+        setTimeout(() => ripple.remove(), 440);
       }
     }
 
@@ -1598,7 +1763,7 @@ class BrowserPilotInPageRuntime {
         focusRing.style.width = `${targetBox.width + 4}px`;
         focusRing.style.height = `${targetBox.height + 4}px`;
         focusRing.style.borderColor =
-          phase === 'type' ? 'rgba(37,99,235,0.85)' : 'rgba(59,130,246,0.65)';
+          phase === 'type' ? 'rgba(37,99,235,0.88)' : 'rgba(59,130,246,0.68)';
       } else if (phase !== 'move') {
         focusRing.style.opacity = '0';
       }
@@ -1608,19 +1773,11 @@ class BrowserPilotInPageRuntime {
     if (pill && stepLabel) {
       pill.textContent = `Browser-Pilot · ${stepLabel}`;
     }
-
-    if (this.hudFadeTimer) clearTimeout(this.hudFadeTimer);
-    this.hudFadeTimer = window.setTimeout(() => {
-      const r = document.getElementById(HUD_ROOT_ID);
-      if (r) r.style.opacity = '0.32';
-      const fr = document.getElementById('__bp_hud_focus_ring__');
-      if (fr) fr.style.opacity = '0';
-    }, 2200);
   }
 
   public setHudVisibility(visible: boolean): void {
     const r = document.getElementById(HUD_ROOT_ID);
-    if (r) r.style.display = visible ? 'block' : 'none';
+    if (r) r.style.visibility = visible ? 'visible' : 'hidden';
   }
 
   /**

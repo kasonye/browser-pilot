@@ -55,38 +55,42 @@ const MIME_BY_EXT: Record<string, string> = {
 };
 
 export interface PaceTimings {
-  glideMs: number;
+  baseGlideMs: number;
   preClickPauseMs: number;
   pressHoldMs: number;
+  postClickToTypeMs: number;
   charDelayMs: number;
-  postSelectPauseMs: number;
+  postComponentPauseMs: number;
   batchInterStepMs: number;
 }
 
 const PACE_PROFILES: Record<ActionPace, PaceTimings> = {
   fast: {
-    glideMs: 0,
+    baseGlideMs: 0,
     preClickPauseMs: 0,
     pressHoldMs: 0,
+    postClickToTypeMs: 0,
     charDelayMs: 0,
-    postSelectPauseMs: 0,
+    postComponentPauseMs: 0,
     batchInterStepMs: 0,
   },
   human: {
-    glideMs: 210,
-    preClickPauseMs: 55,
-    pressHoldMs: 42,
-    charDelayMs: 28,
-    postSelectPauseMs: 120,
-    batchInterStepMs: 140,
+    baseGlideMs: 360,
+    preClickPauseMs: 85,
+    pressHoldMs: 55,
+    postClickToTypeMs: 115,
+    charDelayMs: 54,
+    postComponentPauseMs: 240,
+    batchInterStepMs: 180,
   },
   slow: {
-    glideMs: 340,
-    preClickPauseMs: 110,
-    pressHoldMs: 65,
-    charDelayMs: 50,
-    postSelectPauseMs: 210,
-    batchInterStepMs: 250,
+    baseGlideMs: 560,
+    preClickPauseMs: 140,
+    pressHoldMs: 80,
+    postClickToTypeMs: 180,
+    charDelayMs: 85,
+    postComponentPauseMs: 380,
+    batchInterStepMs: 280,
   },
 };
 
@@ -99,6 +103,7 @@ const sleepMs = (ms: number): Promise<void> =>
  */
 export class ActionActuator {
   private pace: ActionPace;
+  private cursorPos = { x: 420, y: 260 };
 
   constructor(
     private readonly mux: CdpMultiplexer,
@@ -224,15 +229,17 @@ export class ActionActuator {
           const timings = this.getTimings();
           if (cmd.ref) {
             const binding = await resolvePrimary(cmd.ref);
-            await this.clickTarget(pageSession, binding, 'left', 1, `type "${cmd.value.slice(0, 24)}"`);
+            await this.clickTarget(pageSession, binding, 'left', 1, `focus ${cmd.ref}`);
+            await sleepMs(timings.postClickToTypeMs);
           }
           if (timings.charDelayMs > 0 && cmd.value.length > 0) {
-            const stepSize = Math.max(1, Math.ceil(cmd.value.length / 20));
+            const stepSize = Math.max(1, Math.ceil(cmd.value.length / 48));
             for (let pos = 0; pos < cmd.value.length; pos += stepSize) {
               const chunk = cmd.value.slice(pos, pos + stepSize);
               await pageSession.send('Input.insertText', { text: chunk });
               if (pos + stepSize < cmd.value.length) {
-                await sleepMs(timings.charDelayMs);
+                const jitter = Math.round((Math.random() - 0.5) * 14);
+                await sleepMs(Math.max(18, timings.charDelayMs + jitter));
               }
             }
           } else {
@@ -242,6 +249,7 @@ export class ActionActuator {
             await sleepMs(timings.preClickPauseMs);
             await this.dispatchKeyPress(pageSession, 'Enter');
           }
+          await sleepMs(timings.postComponentPauseMs);
           break;
         }
         case 'fill':
@@ -256,27 +264,95 @@ export class ActionActuator {
           const scrollCheck = await this.scrollAndVerifyTarget(pageSession, targetSession, binding);
           if (scrollCheck.scrolled) scrolledDuringAct = true;
 
-          if (this.enableLiveHud && scrollCheck.rect) {
-            const cx = scrollCheck.safePoint?.x ?? scrollCheck.rect.x + Math.min(28, scrollCheck.rect.width / 2);
-            const cy = scrollCheck.safePoint?.y ?? scrollCheck.rect.y + scrollCheck.rect.height / 2;
-            const hudDesc = `${cmd.op} ${cmd.ref} "${cmd.value.slice(0, 24)}"`;
-            if (timings.glideMs > 0) {
-              await this.emitHud(pageSession, cx, cy, hudDesc, scrollCheck.rect, 'move', timings.glideMs);
-              await pageSession.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy }).catch(() => {});
-              await sleepMs(timings.glideMs);
-              await this.emitHud(
-                pageSession,
-                cx,
-                cy,
-                hudDesc,
-                scrollCheck.rect,
-                cmd.op === 'fill' ? 'type' : 'click',
-                60
-              );
-              await sleepMs(timings.preClickPauseMs);
-            } else {
-              void this.emitHud(pageSession, cx, cy, hudDesc, scrollCheck.rect, 'type', 60);
+          // Resolve exact fillable control box (forwarding <label> to its <input> so mouse clicks inside the input!)
+          let clickX = scrollCheck.safePoint?.x ?? (scrollCheck.rect ? scrollCheck.rect.x + Math.min(34, scrollCheck.rect.width * 0.3) : 200);
+          let clickY = scrollCheck.safePoint?.y ?? (scrollCheck.rect ? scrollCheck.rect.y + scrollCheck.rect.height / 2 : 200);
+          let visualRect = scrollCheck.rect;
+          let isNativeSelect = binding.node.tag === 'select';
+          const isPortalCombobox =
+            cmd.op === 'select' &&
+            !isNativeSelect &&
+            (binding.node.role === 'combobox' || binding.node.role === 'listbox');
+
+          if (timings.baseGlideMs > 0) {
+            const fillBoxRes = await targetSession
+              .send<{
+                result?: {
+                  value?: {
+                    x: number;
+                    y: number;
+                    rect: { x: number; y: number; width: number; height: number };
+                    isNativeSelect: boolean;
+                  } | null;
+                };
+              }>('Runtime.evaluate', {
+                expression: `window.__bp?.resolveFillTargetBox(${binding.bpId})`,
+                returnByValue: true,
+              })
+              .catch(() => null);
+            const fb = fillBoxRes?.result?.value;
+            if (fb && targetSession === pageSession) {
+              clickX = fb.x;
+              clickY = fb.y;
+              visualRect = fb.rect;
+              isNativeSelect = fb.isNativeSelect;
             }
+          }
+
+          const showHud = this.enableLiveHud || this.pace !== 'fast';
+          let physicallyFocused = false;
+
+          // Humanized Step 1 & 2: Visibly glide mouse along curved trajectory & physically click focus!
+          // (Skip here only for custom Portal Combobox because executePortalComboboxSelect glides & clicks it directly)
+          if (!isPortalCombobox && timings.baseGlideMs > 0) {
+            const hudLabel =
+              cmd.op === 'fill'
+                ? `focus & type ${cmd.ref} "${cmd.value.slice(0, 22)}"`
+                : `select ${cmd.ref} "${cmd.value.slice(0, 22)}"`;
+
+            await this.glideMouseTrajectory(pageSession, clickX, clickY, hudLabel, visualRect);
+            await sleepMs(timings.preClickPauseMs);
+
+            if (showHud) {
+              await this.emitHud(pageSession, clickX, clickY, hudLabel, visualRect, 'click');
+            }
+
+            // Physically click inside text inputs / contenteditable so real focus + blinking caret activate!
+            // (On native <select>, avoid Win32 OS menu lockup while still showing click ripple + focus)
+            if (!isNativeSelect) {
+              await pageSession.send('Input.dispatchMouseEvent', {
+                type: 'mousePressed',
+                x: clickX,
+                y: clickY,
+                button: 'left',
+                buttons: 1,
+                clickCount: 1,
+              });
+              await sleepMs(timings.pressHoldMs);
+              await pageSession.send('Input.dispatchMouseEvent', {
+                type: 'mouseReleased',
+                x: clickX,
+                y: clickY,
+                button: 'left',
+                buttons: 0,
+                clickCount: 1,
+              });
+              physicallyFocused = true;
+            }
+
+            if (showHud && cmd.op === 'fill') {
+              await this.emitHud(pageSession, clickX, clickY, hudLabel, visualRect, 'type');
+            }
+            await sleepMs(timings.postClickToTypeMs);
+          } else if (showHud && visualRect) {
+            void this.emitHud(
+              pageSession,
+              clickX,
+              clickY,
+              `${cmd.op} ${cmd.ref} "${cmd.value.slice(0, 22)}"`,
+              visualRect,
+              'type'
+            );
           }
 
           const useHumanStream = cmd.op === 'fill' && timings.charDelayMs > 0;
@@ -305,23 +381,27 @@ export class ActionActuator {
             await this.executePortalComboboxSelect(pageSession, targetSession, binding, cmd.value);
             valueMutatedDirectly = true;
           } else if (syncInfo?.needsKeystrokeFallback) {
-            await this.executePhysicalKeystrokeFill(pageSession, targetSession, binding, cmd.value);
+            await this.executePhysicalKeystrokeFill(
+              pageSession,
+              targetSession,
+              binding,
+              cmd.value,
+              physicallyFocused
+            );
             valueMutatedDirectly = true;
           } else if (!syncInfo?.ok) {
             throw new BpError('INVALID_PARAMS', syncInfo?.reason ?? `Failed to ${cmd.op} ${cmd.ref}`);
-          } else {
-            if (syncInfo.previousValue !== syncInfo.currentValue) {
-              valueMutatedDirectly = true;
-            }
-            if (cmd.op === 'select' && timings.postSelectPauseMs > 0) {
-              await sleepMs(timings.postSelectPauseMs);
-            }
+          } else if (syncInfo.previousValue !== syncInfo.currentValue) {
+            valueMutatedDirectly = true;
           }
 
           if (cmd.submit) {
             await sleepMs(timings.preClickPauseMs);
             await this.dispatchKeyPress(pageSession, 'Enter');
           }
+
+          // Dwell briefly on completed component so the viewer clearly sees it finish before moving to the next!
+          await sleepMs(timings.postComponentPauseMs);
           break;
         }
         case 'check':
@@ -350,15 +430,17 @@ export class ActionActuator {
             const timings = this.getTimings();
             const pt = await this.prepareClickCoordinates(pageSession, binding);
             if (pt.scrolled) scrolledDuringAct = true;
-            if (this.enableLiveHud) {
-              await this.emitHud(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect, 'move', timings.glideMs);
-              await sleepMs(timings.glideMs);
+            if (timings.baseGlideMs > 0) {
+              await this.glideMouseTrajectory(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect);
+            } else if (this.enableLiveHud) {
+              void this.emitHud(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect, 'move');
             }
             await pageSession.send('Input.dispatchMouseEvent', {
               type: 'mouseMoved',
               x: pt.x,
               y: pt.y,
             });
+            await sleepMs(timings.preClickPauseMs);
           } else {
             const button = cmd.op === 'rightclick' ? 'right' : 'left';
             const clickCount = cmd.op === 'dblclick' ? 2 : 1;
@@ -370,6 +452,7 @@ export class ActionActuator {
               `${cmd.op} ${cmd.ref}${binding.node.name ? ` "${binding.node.name.slice(0, 24)}"` : ''}`
             );
             if (sc) scrolledDuringAct = true;
+            await sleepMs(this.getTimings().postComponentPauseMs);
           }
           break;
         }
@@ -574,6 +657,63 @@ export class ActionActuator {
     });
   }
 
+  /**
+   * Drives the in-page 60fps quadratic-Bezier cursor animation concurrently with spaced
+   * real CDP mouseMoved events so hover states & human eye tracking work seamlessly!
+   */
+  private async glideMouseTrajectory(
+    pageSession: CdpSession,
+    toX: number,
+    toY: number,
+    label: string,
+    rect?: { x: number; y: number; width: number; height: number }
+  ): Promise<void> {
+    const timings = this.getTimings();
+    const fromX = this.cursorPos.x;
+    const fromY = this.cursorPos.y;
+    const dist = Math.hypot(toX - fromX, toY - fromY);
+
+    if (timings.baseGlideMs <= 0) {
+      this.cursorPos = { x: toX, y: toY };
+      return;
+    }
+
+    // Fitts's-Law human duration: scales smoothly with screen distance (270ms short -> 620ms long in 'human')
+    const scale = this.pace === 'slow' ? 1.45 : 1.0;
+    const durationMs = Math.round(
+      Math.min(640 * scale, Math.max(260 * scale, (175 + Math.sqrt(dist) * 14.5) * scale))
+    );
+
+    const animPromise = pageSession
+      .send('Runtime.evaluate', {
+        expression: `window.__bp?.animateCursorTrajectory(${Math.round(fromX)}, ${Math.round(
+          fromY
+        )}, ${Math.round(toX)}, ${Math.round(toY)}, ${durationMs}, ${JSON.stringify(label)}, ${
+          rect ? JSON.stringify(rect) : 'undefined'
+        })`,
+        awaitPromise: true,
+      })
+      .catch(() => {});
+
+    // Dispatch 4 intermediate physical mouseMoved waypoints along the trajectory for authentic :hover CSS
+    const steps = 4;
+    const stepWait = Math.floor(durationMs / steps);
+    const waypointsTask = (async () => {
+      for (let s = 1; s <= steps; s++) {
+        await sleepMs(stepWait);
+        const t = s / steps;
+        const wx = Math.round(fromX + (toX - fromX) * t);
+        const wy = Math.round(fromY + (toY - fromY) * t);
+        await pageSession
+          .send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: wx, y: wy })
+          .catch(() => {});
+      }
+    })();
+
+    await Promise.all([animPromise, waypointsTask]);
+    this.cursorPos = { x: toX, y: toY };
+  }
+
   private async emitHud(
     pageSession: CdpSession,
     x: number,
@@ -583,6 +723,7 @@ export class ActionActuator {
     phase: 'move' | 'click' | 'type' = 'click',
     glideMs = 210
   ): Promise<void> {
+    this.cursorPos = { x, y };
     await pageSession
       .send('Runtime.evaluate', {
         expression: `window.__bp?.showActionHud(${Number(x) || 0}, ${Number(y) || 0}, ${JSON.stringify(
@@ -633,19 +774,24 @@ export class ActionActuator {
 
     // 3. Click matched portal option physically
     const timings = this.getTimings();
-    if (this.enableLiveHud) {
-      if (timings.glideMs > 0) {
-        await this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`, undefined, 'move', timings.glideMs);
-        await sleepMs(timings.glideMs);
-      }
-      await this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`, undefined, 'click', 60);
+    const showHud = this.enableLiveHud || this.pace !== 'fast';
+    if (timings.baseGlideMs > 0) {
+      await this.glideMouseTrajectory(
+        pageSession,
+        foundOption.x,
+        foundOption.y,
+        `select "${foundOption.matchedText}"`
+      );
+      await sleepMs(timings.preClickPauseMs);
+    }
+    if (showHud) {
+      await this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`, undefined, 'click');
     }
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: foundOption.x,
       y: foundOption.y,
     });
-    await sleepMs(timings.preClickPauseMs);
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x: foundOption.x,
@@ -669,10 +815,14 @@ export class ActionActuator {
     pageSession: CdpSession,
     targetSession: CdpSession,
     binding: InternalNodeBinding,
-    text: string
+    text: string,
+    alreadyFocused = false
   ): Promise<void> {
     // Focus with a real physical click so masked inputs / custom datepickers initialize cursor state
-    await this.clickTarget(pageSession, binding, 'left', 1, `focus ${binding.ref}`);
+    if (!alreadyFocused) {
+      await this.clickTarget(pageSession, binding, 'left', 1, `focus ${binding.ref}`);
+      await sleepMs(this.getTimings().postClickToTypeMs);
+    }
 
     // Select All (Ctrl+A on Win/Linux, Meta+A on macOS) + Backspace
     const modBit = process.platform === 'darwin' ? 4 : 2;
@@ -862,20 +1012,18 @@ export class ActionActuator {
     hudLabel?: string
   ): Promise<boolean> {
     const timings = this.getTimings();
+    const showHud = this.enableLiveHud || this.pace !== 'fast';
     const pt = await this.prepareClickCoordinates(pageSession, binding);
 
-    if (this.enableLiveHud && hudLabel && timings.glideMs > 0) {
-      await this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'move', timings.glideMs);
-      await pageSession.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: pt.x,
-        y: pt.y,
-      });
-      await sleepMs(timings.glideMs + timings.preClickPauseMs);
-      await this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click', 60);
+    if (timings.baseGlideMs > 0 && hudLabel) {
+      await this.glideMouseTrajectory(pageSession, pt.x, pt.y, hudLabel, pt.rect);
+      await sleepMs(timings.preClickPauseMs);
+      if (showHud) {
+        await this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click');
+      }
     } else {
-      if (this.enableLiveHud && hudLabel) {
-        void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click', 60);
+      if (showHud && hudLabel) {
+        void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click');
       }
       await pageSession.send('Input.dispatchMouseEvent', {
         type: 'mouseMoved',
