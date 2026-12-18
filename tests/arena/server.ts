@@ -141,6 +141,8 @@ const ARENA_HTML = `<!DOCTYPE html>
         <button id="mutate-visual-btn" class="btn">Mutate Banner Style</button>
         <button id="reset-visual-btn" class="btn">Reset Banner Style</button>
         <div id="visual-banner" style="padding:8px;background:#e0f2fe;border-radius:4px;margin-top:6px;">Visual Status: Normal</div>
+        <div id="dynamic-clock-box" role="status" aria-label="Dynamic Clock" style="padding:4px 8px;background:#fef3c7;border-radius:4px;margin-top:4px;display:inline-block;">Clock: 10:00:00</div>
+        <button id="tick-clock-btn" class="btn">Tick Dynamic Clock</button>
       </div>
     </section>
 
@@ -164,6 +166,22 @@ const ARENA_HTML = `<!DOCTYPE html>
         </tbody>
       </table>
       <span id="gesture-status">gesture:idle</span>
+    </section>
+
+    <!-- 12. v0.7 Shadow DOM, Combo Keys, Canvas Coords & Conditional Async Wait Lab -->
+    <section class="panel">
+      <h2>12. v0.7 Shadow DOM, Combo Keys, Canvas &amp; Async Wait</h2>
+      <div id="shadow-host"></div>
+      <span id="shadow-status">shadow:idle</span>
+      <div style="margin-top:8px;">
+        <canvas id="hit-canvas" width="120" height="44" style="border:1px solid #475569;background:#eff6ff;vertical-align:middle;"></canvas>
+        <span id="canvas-status">canvas:idle</span>
+        <span id="shortcut-status" style="margin-left:8px;">shortcut:idle</span>
+      </div>
+      <div style="margin-top:8px;">
+        <button id="delayed-job-btn" class="btn">Trigger Delayed Job</button>
+        <span id="delayed-job-status">job:idle</span>
+      </div>
     </section>
   </div>
 
@@ -278,10 +296,10 @@ const ARENA_HTML = `<!DOCTYPE html>
       }
     });
 
-    // 7. Rich-Text Same-Origin Iframe Setup
+    // 7. Rich-Text Same-Origin Iframe Setup (includes cross-realm native <input> for v0.7 test!)
     const ifr = document.getElementById('tinymce-mock');
     ifr.contentDocument.open();
-    ifr.contentDocument.write('<!DOCTYPE html><html><body style="margin:6px;"><div id="rte-body" contenteditable="true" role="textbox" aria-label="Rich Memo Editor">Initial memo</div></body></html>');
+    ifr.contentDocument.write('<!DOCTYPE html><html><body style="margin:6px;"><div id="rte-body" contenteditable="true" role="textbox" aria-label="Rich Memo Editor">Initial memo</div><input id="iframe-native-input" type="text" aria-label="Iframe Native Field" style="margin-top:4px;" /></body></html>');
     ifr.contentDocument.close();
 
     // 8. Custom Drag-and-Drop Dropzone
@@ -475,6 +493,43 @@ const ARENA_HTML = `<!DOCTYPE html>
     };
     dualRow.addEventListener('click', selectDual);
     dualRow.addEventListener('dblclick', enterDual);
+
+    // 17. v0.7 Shadow DOM component, Dynamic Clock Mask, Control+K shortcut, Canvas click & Delayed Async Job
+    document.getElementById('tick-clock-btn').addEventListener('click', () => {
+      const box = document.getElementById('dynamic-clock-box');
+      box.style.background = '#f97316';
+      box.style.color = '#ffffff';
+      box.textContent = 'Clock: 23:59:59';
+    });
+
+    const shadowHost = document.getElementById('shadow-host');
+    const sr = shadowHost.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<button id="shadow-approve-btn" style="padding:6px 12px;background:#0ea5e9;color:#fff;border:none;border-radius:4px;cursor:pointer;">Shadow Approve</button>';
+    sr.getElementById('shadow-approve-btn').addEventListener('click', () => {
+      document.getElementById('shadow-status').textContent = 'SHADOW_CLICKED_OK';
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        document.getElementById('shortcut-status').textContent = 'SHORTCUT_CTRL_K_OK';
+      }
+    });
+
+    document.getElementById('hit-canvas').addEventListener('click', (e) => {
+      const r = e.currentTarget.getBoundingClientRect();
+      const cx = Math.round(e.clientX - r.left);
+      const cy = Math.round(e.clientY - r.top);
+      document.getElementById('canvas-status').textContent = 'CANVAS_CLICKED:' + cx + ',' + cy;
+    });
+
+    document.getElementById('delayed-job-btn').addEventListener('click', () => {
+      document.getElementById('delayed-job-status').textContent = 'job:running';
+      console.warn('DELAYED_JOB_WARN');
+      setTimeout(() => {
+        document.getElementById('delayed-job-status').textContent = 'DELAYED_JOB_FINISHED';
+      }, 320);
+    });
   </script>
 </body>
 </html>`;

@@ -1,10 +1,16 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { synthesizePlaywrightLocator } from '../../src/causal/reporter.js';
+import { parseKeyCombo } from '../../src/actuation/actuator.js';
+import { deserializeBiDiValue } from '../../src/bidi/bidi-bridge.js';
+import { buildScopedFetchPatterns } from '../../src/causal/mocker.js';
+import { synthesizePlaywrightLocator, TrajectoryReporter } from '../../src/causal/reporter.js';
+import { redactHeaders, TelemetryMonitor } from '../../src/causal/telemetry.js';
 import { installAgentSkills } from '../../src/interfaces/skill-installer.js';
 import { computeSnapshotDelta, formatSnapshotText } from '../../src/perception/differ.js';
+import { computeNodePngDiff, decodePngBuffer, encodePngBuffer } from '../../src/perception/visual-diff.js';
 import type { SemanticNode } from '../../src/protocol/snapshot.js';
 
 function mockNode(overrides: Partial<SemanticNode> & { ref: string; role: string; name: string }): SemanticNode {
@@ -26,7 +32,13 @@ function mockNode(overrides: Partial<SemanticNode> & { ref: string; role: string
   };
 }
 
-describe('Incremental Structural Delta & Skill Installer Unit Tests', () => {
+function makeFakeSession(): any {
+  const ee = new EventEmitter();
+  (ee as any).send = async () => ({ body: '', base64Encoded: false });
+  return ee;
+}
+
+describe('Core Unit Tests (Delta, Telemetry, Visual Diff, Key Combos, Mocker, Reporter & Installer)', () => {
   it('computes compact delta for added, modified, and removed semantic nodes', () => {
     const prev: SemanticNode[] = [
       mockNode({ ref: 'e1', role: 'textbox', name: 'Username', value: '' }),
@@ -63,16 +75,18 @@ describe('Incremental Structural Delta & Skill Installer Unit Tests', () => {
     expect(text).toContain('became enabled');
   });
 
-  it('installs project-scoped SKILL.md and anti-blind-script rules cleanly and idempotently', () => {
+  it('installs project-scoped SKILL.md, rules, and multi-agent MCP configs idempotently', () => {
     const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-skill-test-'));
     try {
       const res1 = installAgentSkills({ projectDir: tmpProj, withRules: true, withMcp: true });
       expect(res1.installedPaths.length).toBeGreaterThanOrEqual(3);
       expect(res1.updatedRuleFiles).toHaveLength(3);
-      expect(res1.updatedMcpFiles).toHaveLength(1);
+      expect(res1.updatedMcpFiles).toHaveLength(3);
       expect(fs.existsSync(path.join(tmpProj, '.github', 'skills', 'browser-pilot', 'SKILL.md'))).toBe(true);
       expect(fs.existsSync(path.join(tmpProj, '.github', 'copilot-instructions.md'))).toBe(true);
       expect(fs.existsSync(path.join(tmpProj, '.vscode', 'mcp.json'))).toBe(true);
+      expect(fs.existsSync(path.join(tmpProj, '.mcp.json'))).toBe(true);
+      expect(fs.existsSync(path.join(tmpProj, '.cursor', 'mcp.json'))).toBe(true);
 
       // Second run must update idempotently without duplicating rule blocks
       installAgentSkills({ projectDir: tmpProj, withRules: true, withMcp: true });
@@ -127,5 +141,264 @@ describe('Incremental Structural Delta & Skill Installer Unit Tests', () => {
         interactiveSource: 'react',
       })
     ).toBe(`page.getByText("Quick Approve Item", { exact: true })`);
+  });
+
+  it('preserves TelemetryMonitor checkpoint integrity past 500-request ring eviction & redirect hops', () => {
+    const mon = new TelemetryMonitor();
+    const fakeSession = makeFakeSession();
+    mon.attachSession(fakeSession);
+
+    // Emit 520 requests to overflow the 500-item ring buffer
+    for (let i = 1; i <= 520; i++) {
+      fakeSession.emit('Network.requestWillBeSent', {
+        requestId: `req-${i}`,
+        type: 'Fetch',
+        request: { url: `http://localhost/api/item/${i}`, method: 'GET', headers: {} },
+      });
+      fakeSession.emit('Network.responseReceived', {
+        requestId: `req-${i}`,
+        response: { status: 200, mimeType: 'application/json' },
+      });
+      fakeSession.emit('Network.loadingFinished', { requestId: `req-${i}` });
+    }
+
+    // Create checkpoint AFTER ring buffer is already full, then emit 2 more requests (including a redirect!)
+    const cp = mon.createCheckpoint();
+    fakeSession.emit('Network.requestWillBeSent', {
+      requestId: 'req-after-1',
+      type: 'Fetch',
+      request: {
+        url: 'http://localhost/api/auth',
+        method: 'POST',
+        headers: { Authorization: 'Bearer super-secret-jwt-9876', Cookie: 'sid=abcdef123456' },
+      },
+    });
+    // Redirect reusing same requestId
+    fakeSession.emit('Network.requestWillBeSent', {
+      requestId: 'req-after-1',
+      type: 'Fetch',
+      redirectResponse: { status: 302 },
+      request: { url: 'http://localhost/api/auth/final', method: 'GET', headers: {} },
+    });
+    fakeSession.emit('Network.responseReceived', {
+      requestId: 'req-after-1',
+      response: { status: 200, mimeType: 'application/json' },
+    });
+    fakeSession.emit('Network.loadingFinished', { requestId: 'req-after-1' });
+
+    const delta = mon.collectDelta(cp);
+    expect(delta.totalRequests).toBe(2);
+    expect(delta.causalRequests).toBe(2);
+    expect(mon.hasCompletedResponseMatching(cp, '*/api/auth/final')).toBeDefined();
+
+    // Verify archived redirect hop kept redacted Authorization & Cookie headers
+    const archived = mon.inspectRequests({ reqId: 'req-after-1#r1' });
+    expect(archived).toHaveLength(1);
+    expect(archived[0].status).toBe(302);
+    expect(archived[0].requestHeaders?.Authorization).toBe('Bearer ***9876');
+    expect(archived[0].requestHeaders?.Cookie).toBe('***3456');
+  });
+
+  it('accurately detects Soft-API & GraphQL errors without false-positiving on entity DTOs', () => {
+    const mon = new TelemetryMonitor();
+
+    // Normal business DTOs MUST NOT false-positive!
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ code: 'USD', rate: 7.8 })).isSoftErr).toBe(false);
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ code: 'HK-001', name: 'Hong Kong' })).isSoftErr).toBe(false);
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ code: 1, label: 'Category A' })).isSoftErr).toBe(false);
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ code: 0, success: true, data: 'ok' })).isSoftErr).toBe(false);
+
+    // Genuine soft errors MUST trigger!
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ success: false, msg: 'Locked' })).isSoftErr).toBe(true);
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ code: 5001, message: 'Forbidden' })).isSoftErr).toBe(true);
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ code: 'ERR_TOKEN', error: 'Expired' })).isSoftErr).toBe(true);
+    expect(mon.evaluateSoftErrorPayload(JSON.stringify({ errCode: 'E_QUOTA' })).isSoftErr).toBe(true);
+
+    // GraphQL errors[] payload MUST trigger!
+    const gql = mon.evaluateSoftErrorPayload(
+      JSON.stringify({ data: null, errors: [{ message: 'Unauthorized field' }] })
+    );
+    expect(gql.isSoftErr).toBe(true);
+    expect(gql.message).toContain('Unauthorized field');
+  });
+
+  it('captures full console logs & WebSocket frames and redacts sensitive headers', () => {
+    const mon = new TelemetryMonitor();
+    const fakeSession = makeFakeSession();
+    mon.attachSession(fakeSession);
+
+    fakeSession.emit('Runtime.consoleAPICalled', {
+      type: 'warning',
+      args: [{ value: 'Deprecated API called' }],
+      stackTrace: { callFrames: [{ url: 'app.js', lineNumber: 41 }] },
+    });
+    fakeSession.emit('Runtime.consoleAPICalled', {
+      type: 'log',
+      args: [{ value: 'State synced' }],
+    });
+    fakeSession.emit('Network.webSocketCreated', { requestId: 'ws1', url: 'wss://app/ws' });
+    fakeSession.emit('Network.webSocketFrameReceived', {
+      requestId: 'ws1',
+      response: { payloadData: '{"event":"tick"}' },
+    });
+
+    expect(mon.inspectConsole({ level: 'warn' })).toHaveLength(1);
+    expect(mon.inspectConsole({ level: 'warn' })[0].lineNumber).toBe(42);
+    expect(mon.inspectConsole()).toHaveLength(2);
+    expect(mon.inspectWebSockets({ urlFilter: '/ws' })).toHaveLength(1);
+
+    const redacted = redactHeaders({ 'X-Api-Key': 'sk-live-1234567890', Accept: 'application/json' });
+    expect(redacted?.['X-Api-Key']).toBe('***7890');
+    expect(redacted?.Accept).toBe('application/json');
+  });
+
+  it('decodes/encodes PNGs and computes CSP-immune visual diffs with maskRects', () => {
+    const w = 16;
+    const h = 16;
+    const baseRgba = new Uint8Array(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      baseRgba[i * 4] = 240;
+      baseRgba[i * 4 + 1] = 244;
+      baseRgba[i * 4 + 2] = 248;
+      baseRgba[i * 4 + 3] = 255;
+    }
+    const basePng = encodePngBuffer(w, h, baseRgba);
+    const decoded = decodePngBuffer(basePng);
+    expect(decoded.width).toBe(w);
+    expect(decoded.height).toBe(h);
+
+    // Identical images -> 0 diff
+    const same = computeNodePngDiff(basePng, basePng);
+    expect(same.diffPixels).toBe(0);
+    expect(same.diffPercent).toBe(0);
+
+    // Mutate a 4x4 block at (4,4)
+    const modRgba = new Uint8Array(baseRgba);
+    for (let y = 4; y < 8; y++) {
+      for (let x = 4; x < 8; x++) {
+        const idx = (y * w + x) * 4;
+        modRgba[idx] = 20;
+        modRgba[idx + 1] = 20;
+        modRgba[idx + 2] = 20;
+      }
+    }
+    const modPng = encodePngBuffer(w, h, modRgba);
+
+    const unmasked = computeNodePngDiff(basePng, modPng);
+    expect(unmasked.diffPixels).toBe(16);
+    expect(unmasked.boundingBox).toEqual({ x: 4, y: 4, width: 4, height: 4 });
+    expect(decodePngBuffer(unmasked.diffPngBuffer).width).toBe(w);
+
+    // Mask covering (4,4,4,4) -> 0 diff!
+    const masked = computeNodePngDiff(basePng, modPng, {
+      maskRects: [{ x: 4, y: 4, width: 4, height: 4 }],
+    });
+    expect(masked.diffPixels).toBe(0);
+    expect(masked.diffPercent).toBe(0);
+  });
+
+  it('parses combo keyboard shortcuts, scoped fetch patterns & BiDi RemoteValues', () => {
+    expect(parseKeyCombo('Control+K')).toEqual({
+      modifiers: 2,
+      key: 'k',
+      code: 'KeyK',
+      keyCode: 75,
+      text: undefined,
+    });
+    expect(parseKeyCombo('Ctrl+Shift+P')).toEqual({
+      modifiers: 10,
+      key: 'P',
+      code: 'KeyP',
+      keyCode: 80,
+      text: undefined,
+    });
+    expect(parseKeyCombo('Shift+Tab')).toEqual({
+      modifiers: 8,
+      key: 'Tab',
+      code: 'Tab',
+      keyCode: 9,
+      text: undefined,
+    });
+
+    expect(buildScopedFetchPatterns([{ urlPattern: '*/api/pay' }, { urlPattern: '/api/user' }])).toEqual([
+      { urlPattern: '*/api/pay', requestStage: 'Request' },
+      { urlPattern: '*/api/user*', requestStage: 'Request' },
+    ]);
+    expect(buildScopedFetchPatterns([{ urlPattern: '*' }, { urlPattern: '/api/user' }])).toEqual([
+      { urlPattern: '*', requestStage: 'Request' },
+    ]);
+
+    expect(
+      deserializeBiDiValue({
+        type: 'object',
+        value: [
+          ['ok', { type: 'boolean', value: true }],
+          ['items', { type: 'array', value: [{ type: 'number', value: 42 }, { type: 'string', value: 'hi' }] }],
+        ],
+      })
+    ).toEqual({ ok: true, items: [42, 'hi'] });
+  });
+
+  it('redacts password secrets and compiles dialog/route mocks in TrajectoryReporter', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-rep-test-'));
+    try {
+      const rep = new TrajectoryReporter();
+      rep.recordDialogPolicy({ action: 'dismiss', once: true });
+      rep.recordMockRule({ urlPattern: '*/api/checkout', status: 503, body: '{"err":"busy"}', times: 1 });
+      rep.recordAction({
+        ok: true,
+        status: 'OK',
+        action: { op: 'fill', ref: 'e2', value: 'MySuperSecret123!' },
+        resolvedTarget: {
+          ref: 'e2',
+          tag: 'input',
+          inputType: 'password',
+          role: 'textbox',
+          name: 'Password',
+          domId: 'pwd',
+          interactiveSource: 'native',
+        },
+        durationMs: 12,
+        causal: { verified: true, retried: false, signals: ['value_changed'], settleDurationMs: 5 },
+        telemetry: {
+          totalRequests: 0,
+          causalRequests: 0,
+          completedUrls: [],
+          networkAnomalies: [],
+          consoleAnomalies: [],
+          downloads: [],
+        },
+        snapshot: {
+          mode: 'delta',
+          url: 'http://localhost/login',
+          title: 'Login',
+          viewport: { width: 1440, height: 900 },
+          timestamp: Date.now(),
+          scanDurationMs: 4,
+          totalDomNodes: 10,
+          visibleInteractiveCount: 2,
+          occludedCount: 0,
+          nodes: [],
+          formatted: '[Delta] ok',
+        },
+        formatted: '[Result] OK',
+      });
+
+      const htmlOut = path.join(tmpDir, 'rep.html');
+      const specOut = path.join(tmpDir, 'rep.spec.ts');
+      rep.exportHtmlReport(htmlOut);
+      rep.exportPlaywrightSpec(specOut);
+
+      const html = fs.readFileSync(htmlOut, 'utf8');
+      const spec = fs.readFileSync(specOut, 'utf8');
+      expect(html).not.toContain('MySuperSecret123!');
+      expect(html).toContain('********');
+      expect(spec).not.toContain('MySuperSecret123!');
+      expect(spec).toContain(`process.env.BP_TEST_PASSWORD`);
+      expect(spec).toContain(`page.once('dialog', (d) => d.dismiss())`);
+      expect(spec).toContain(`await page.route("*/api/checkout"`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

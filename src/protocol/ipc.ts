@@ -25,12 +25,22 @@ export interface ActionCommand {
   op: ActionOp;
   ref?: string;
   targetRef?: string;
+  x?: number;
+  y?: number;
+  targetX?: number;
+  targetY?: number;
   value?: string;
   files?: string[];
   submit?: boolean;
   deltaX?: number;
   deltaY?: number;
+  scrollToFind?: string;
+  waitForText?: string;
+  waitForHidden?: string;
+  waitForUrl?: string;
+  waitForResponse?: string;
   expectEffect?: boolean;
+  noRetry?: boolean;
   stepNote?: string;
   timeoutMs?: number;
 }
@@ -71,6 +81,24 @@ export interface ConsoleAnomaly {
   text: string;
   url?: string;
   stack?: string;
+}
+
+export interface ConsoleLogEntry {
+  seq: number;
+  timestamp: number;
+  level: 'log' | 'info' | 'warn' | 'error' | 'debug' | 'assert' | 'uncaught' | 'dialog';
+  text: string;
+  url?: string;
+  lineNumber?: number;
+}
+
+export interface WebSocketFrameEntry {
+  seq: number;
+  timestamp: number;
+  requestId: string;
+  url: string;
+  direction: 'sent' | 'received';
+  payloadPreview: string;
 }
 
 export interface TelemetryDelta {
@@ -155,6 +183,7 @@ export interface AssertOptions {
   noUiAnomalies?: boolean;
   downloadedFile?: string;
   visualBaseline?: string;
+  maskRefs?: string[];
   maxDiffPercent?: number;
   diffOutPath?: string;
   maxApiLatencyMs?: number;
@@ -223,6 +252,7 @@ export interface SessionOpenParams {
   browserChannel?: 'chrome' | 'msedge' | 'chromium' | 'firefox';
   executablePath?: string;
   viewport?: { width: number; height: number };
+  ignoreHTTPSErrors?: boolean;
   softErrorRules?: SoftErrorRuleConfig;
 }
 
@@ -267,6 +297,8 @@ export type DaemonMethod =
   | 'network.unmock'
   | 'network.mocks'
   | 'telemetry.inspect'
+  | 'telemetry.console'
+  | 'telemetry.ws'
   | 'telemetry.clear'
   | 'report.export';
 

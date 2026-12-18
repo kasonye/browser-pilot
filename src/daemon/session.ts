@@ -12,6 +12,7 @@ import { launchManagedBrowser } from '../cdp/launcher.js';
 import type { CdpMultiplexer, CdpSession } from '../cdp/multiplexer.js';
 import { INPAGE_BUNDLE_SOURCE } from '../inpage/generated-bundle.js';
 import { PerceptionEngine } from '../perception/fusion.js';
+import { computeNodePngDiff } from '../perception/visual-diff.js';
 import { BpError } from '../protocol/errors.js';
 import type {
   ActionCommand,
@@ -20,6 +21,7 @@ import type {
   AssertOptions,
   AssertResult,
   BatchReceipt,
+  ConsoleLogEntry,
   DialogPolicy,
   EmulationOptions,
   MockRuleInfo,
@@ -29,8 +31,9 @@ import type {
   SessionAttachParams,
   SessionOpenParams,
   VisualDiffResult,
+  WebSocketFrameEntry,
 } from '../protocol/ipc.js';
-import type { SnapshotOptions, SnapshotResult } from '../protocol/snapshot.js';
+import type { Rect, SnapshotOptions, SnapshotResult } from '../protocol/snapshot.js';
 
 export interface StorageStateFile {
   cookies: any[];
@@ -65,6 +68,7 @@ export class BrowserSession {
   private readonly cleanupFn: () => Promise<void>;
   private readonly viewport?: { width: number; height: number };
   private readonly applyViewportEmulation: boolean;
+  private readonly ignoreHTTPSErrors: boolean;
   private closed = false;
 
   private constructor(params: {
@@ -75,6 +79,7 @@ export class BrowserSession {
     cleanupFn: () => Promise<void>;
     viewport?: { width: number; height: number };
     applyViewportEmulation?: boolean;
+    ignoreHTTPSErrors?: boolean;
     enableLiveHud?: boolean;
     pace?: ActionPace;
     softErrorRules?: SessionOpenParams['softErrorRules'];
@@ -86,6 +91,7 @@ export class BrowserSession {
     this.cleanupFn = params.cleanupFn;
     this.viewport = params.viewport;
     this.applyViewportEmulation = Boolean(params.applyViewportEmulation);
+    this.ignoreHTTPSErrors = params.ignoreHTTPSErrors !== false;
     this.downloadDir = path.join(os.homedir(), '.browser-pilot', 'downloads', params.id);
     this.baselineDir = path.join(os.homedir(), '.browser-pilot', 'baselines');
     fs.mkdirSync(this.downloadDir, { recursive: true });
@@ -146,6 +152,7 @@ export class BrowserSession {
       // Only override device metrics in headless mode or when caller explicitly specifies a custom viewport.
       // Never distort native responsive window dimensions or trigger InspectorOverlay in normal headed mode!
       applyViewportEmulation: isHeadless || explicitViewport,
+      ignoreHTTPSErrors: params.ignoreHTTPSErrors !== false,
       enableLiveHud: !isHeadless,
       pace: params.pace,
       softErrorRules: params.softErrorRules,
@@ -279,6 +286,9 @@ export class BrowserSession {
         sub.send('Runtime.enable').catch(() => {}),
         sub.send('Network.enable', { maxPostDataSize: 65536 }).catch(() => {}),
         sub.send('Accessibility.enable').catch(() => {}),
+        ...(this.ignoreHTTPSErrors && !this.mux.isBiDi
+          ? [sub.send('Security.setIgnoreCertificateErrors', { ignore: true }).catch(() => {})]
+          : []),
       ]);
 
       if (isPage) {
@@ -546,7 +556,11 @@ export class BrowserSession {
 
     if (options.visualBaseline) {
       const maxPct = options.maxDiffPercent ?? 0.5;
-      const vdiff = await this.diffBaseline(options.visualBaseline, options.diffOutPath);
+      const vdiff = await this.diffBaseline(
+        options.visualBaseline,
+        options.diffOutPath,
+        options.maskRefs
+      );
       const ok = vdiff.diffPercent <= maxPct;
       checks.push({
         name: `visualBaseline(${options.visualBaseline})`,
@@ -684,29 +698,39 @@ export class BrowserSession {
     const page = this.getActivePage();
 
     const { cookies = [] } = await page.send<{ cookies: any[] }>('Network.getAllCookies');
-    const storageEval = await page.send<{
-      result?: {
-        value?: {
-          origin: string;
-          localStorage: Array<{ name: string; value: string }>;
-          sessionStorage: Array<{ name: string; value: string }>;
-        };
-      };
-    }>('Runtime.evaluate', {
-      expression: `(() => ({
-        origin: location.origin,
-        localStorage: Object.entries(localStorage).map(([name, value]) => ({ name, value })),
-        sessionStorage: Object.entries(sessionStorage).map(([name, value]) => ({ name, value })),
-      }))()`,
-      returnByValue: true,
-    });
+    const seenOrigins = new Set<string>();
+    const origins: StorageStateFile['origins'] = [];
 
-    const state: StorageStateFile = {
-      cookies,
-      origins: storageEval.result?.value?.origin && storageEval.result.value.origin !== 'null'
-        ? [storageEval.result.value]
-        : [],
-    };
+    // Capture localStorage & sessionStorage across ALL open tabs' distinct origins (supports multi-domain SSO!)
+    const candidateTabs = [page, ...this.mux.getPageSessions().filter((p) => p !== page)];
+    for (const tab of candidateTabs) {
+      const storageEval = await tab
+        .send<{
+          result?: {
+            value?: {
+              origin: string;
+              localStorage: Array<{ name: string; value: string }>;
+              sessionStorage: Array<{ name: string; value: string }>;
+            };
+          };
+        }>('Runtime.evaluate', {
+          expression: `(() => ({
+            origin: location.origin,
+            localStorage: Object.entries(localStorage).map(([name, value]) => ({ name, value })),
+            sessionStorage: Object.entries(sessionStorage).map(([name, value]) => ({ name, value })),
+          }))()`,
+          returnByValue: true,
+        })
+        .catch(() => null);
+
+      const entry = storageEval?.result?.value;
+      if (entry?.origin && entry.origin !== 'null' && !seenOrigins.has(entry.origin)) {
+        seenOrigins.add(entry.origin);
+        origins.push(entry);
+      }
+    }
+
+    const state: StorageStateFile = { cookies, origins };
     fs.writeFileSync(absPath, JSON.stringify(state, null, 2), 'utf8');
     return absPath;
   }
@@ -724,31 +748,29 @@ export class BrowserSession {
     }
 
     if (Array.isArray(state.origins) && state.origins.length > 0) {
-      const originEntry = state.origins[0];
-      await page.send('Page.addScriptToEvaluateOnNewDocument', {
-        source: `(() => {
-          if (location.origin === ${JSON.stringify(originEntry.origin)}) {
-            for (const item of ${JSON.stringify(originEntry.localStorage)}) localStorage.setItem(item.name, item.value);
-            for (const item of ${JSON.stringify(originEntry.sessionStorage)}) sessionStorage.setItem(item.name, item.value);
-          }
-        })()`,
-      });
-      await page
-        .send('Runtime.evaluate', {
-          expression: `(() => {
-            if (location.origin === ${JSON.stringify(originEntry.origin)}) {
-              for (const item of ${JSON.stringify(originEntry.localStorage)}) localStorage.setItem(item.name, item.value);
-              for (const item of ${JSON.stringify(originEntry.sessionStorage)}) sessionStorage.setItem(item.name, item.value);
-            }
-          })()`,
-        })
-        .catch(() => {});
+      const guardKey = `__bp_state_loaded_${Date.now()}`;
+      const hydrateExpr = `(() => {
+        try {
+          if (sessionStorage.getItem(${JSON.stringify(guardKey)}) === '1') return;
+          const entries = ${JSON.stringify(state.origins)};
+          const matched = entries.find((e) => e.origin === location.origin);
+          if (!matched) return;
+          for (const item of matched.localStorage || []) localStorage.setItem(item.name, item.value);
+          for (const item of matched.sessionStorage || []) sessionStorage.setItem(item.name, item.value);
+          sessionStorage.setItem(${JSON.stringify(guardKey)}, '1');
+        } catch {}
+      })()`;
+
+      // One-shot hydration per origin so subsequent reloads/logouts are NOT overwritten by stale auth state!
+      await page.send('Page.addScriptToEvaluateOnNewDocument', { source: hydrateExpr });
+      await page.send('Runtime.evaluate', { expression: hydrateExpr }).catch(() => {});
     }
   }
 
   async addMock(rule: MockRuleInput): Promise<MockRuleInfo> {
     const page = this.getActivePage();
     await this.initializeTargetSession(page);
+    this.reporter.recordMockRule(rule);
     return this.mocker.addRule(page, rule);
   }
 
@@ -824,6 +846,9 @@ export class BrowserSession {
 
   setDialogPolicy(policy?: DialogPolicy): DialogPolicy | { cleared: true } {
     this.telemetry.setDialogPolicy(policy);
+    if (policy) {
+      this.reporter.recordDialogPolicy(policy);
+    }
     return policy ?? { cleared: true };
   }
 
@@ -835,7 +860,11 @@ export class BrowserSession {
     return { name: safeName, filePath };
   }
 
-  async diffBaseline(name: string, outDiffPath?: string): Promise<VisualDiffResult> {
+  async diffBaseline(
+    name: string,
+    outDiffPath?: string,
+    maskRefs?: string[]
+  ): Promise<VisualDiffResult> {
     const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const baselinePath = path.join(this.baselineDir, `${safeName}.png`);
     if (!fs.existsSync(baselinePath)) {
@@ -846,42 +875,47 @@ export class BrowserSession {
       );
     }
 
-    const baselineB64 = fs.readFileSync(baselinePath).toString('base64');
+    const baselineBuf = fs.readFileSync(baselinePath);
     const currentB64 = await this.captureCleanPngBase64();
-    const page = this.getActivePage();
-    await this.perception.ensureInPageRuntime(page);
+    const currentBuf = Buffer.from(currentB64, 'base64');
 
-    const evalRes = await page.send<{
-      result?: {
-        value?: {
-          width: number;
-          height: number;
-          diffPixels: number;
-          totalPixels: number;
-          diffPercent: number;
-          boundingBox?: { x: number; y: number; width: number; height: number };
-          diffPngBase64: string;
-        };
-      };
-      exceptionDetails?: any;
-    }>('Runtime.evaluate', {
-      expression: `window.__bp.computeVisualDiff(${JSON.stringify(baselineB64)}, ${JSON.stringify(currentB64)})`,
-      awaitPromise: true,
-      returnByValue: true,
-    });
+    // Resolve optional dynamic mask regions (scaled by devicePixelRatio for HiDPI accuracy!)
+    let maskRects: Rect[] | undefined;
+    if (maskRefs && maskRefs.length > 0) {
+      const page = this.getActivePage();
+      const dprEval = await page
+        .send<{ result?: { value?: number } }>('Runtime.evaluate', {
+          expression: 'window.devicePixelRatio || 1',
+          returnByValue: true,
+        })
+        .catch(() => null);
+      const dpr = Number(dprEval?.result?.value) || 1;
 
-    if (evalRes.exceptionDetails || !evalRes.result?.value) {
-      throw new BpError('CDP_ERROR', 'Failed to compute in-browser visual diff');
+      const resolved: Rect[] = [];
+      for (const ref of maskRefs) {
+        const binding = this.perception.getBinding(ref);
+        if (binding?.node.box && binding.node.box.width > 0 && binding.node.box.height > 0) {
+          resolved.push({
+            x: binding.node.box.x * dpr,
+            y: binding.node.box.y * dpr,
+            width: binding.node.box.width * dpr,
+            height: binding.node.box.height * dpr,
+          });
+        }
+      }
+      if (resolved.length > 0) maskRects = resolved;
     }
 
-    const raw = evalRes.result.value;
+    // Pure Node.js CSP-immune PNG pixel visual diff (zero external deps, works on strict img-src 'self' sites!)
+    const raw = computeNodePngDiff(baselineBuf, currentBuf, { maskRects });
+
     let savedDiffPath: string | undefined;
     if (outDiffPath || raw.diffPixels > 0) {
       const targetOut = path.resolve(
         outDiffPath ?? path.join(this.baselineDir, `${safeName}.diff.png`)
       );
       fs.mkdirSync(path.dirname(targetOut), { recursive: true });
-      fs.writeFileSync(targetOut, Buffer.from(raw.diffPngBase64, 'base64'));
+      fs.writeFileSync(targetOut, raw.diffPngBuffer);
       savedDiffPath = targetOut;
     }
 
@@ -965,6 +999,14 @@ export class BrowserSession {
 
   inspectNetwork(options?: { last?: number; reqId?: string; anomaliesOnly?: boolean }): NetworkRecord[] {
     return this.telemetry.inspectRequests(options);
+  }
+
+  inspectConsole(options?: { last?: number; level?: string }): ConsoleLogEntry[] {
+    return this.telemetry.inspectConsole(options);
+  }
+
+  inspectWebSockets(options?: { last?: number; urlFilter?: string }): WebSocketFrameEntry[] {
+    return this.telemetry.inspectWebSockets(options);
   }
 
   exportReport(options: { htmlPath?: string; specPath?: string }): { htmlPath?: string; specPath?: string } {

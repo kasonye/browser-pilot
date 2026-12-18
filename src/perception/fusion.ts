@@ -9,6 +9,7 @@ import type {
   SnapshotOptions,
   SnapshotResult,
 } from '../protocol/snapshot.js';
+import { BP_VERSION } from '../protocol/version.js';
 import { computeSnapshotDelta, formatSnapshotText } from './differ.js';
 
 interface CdpDomSnapshotNode {
@@ -66,7 +67,7 @@ export class PerceptionEngine {
     if (!INPAGE_BUNDLE_SOURCE) return;
     const check = await pageSession
       .send<{ result?: { value?: boolean } }>('Runtime.evaluate', {
-        expression: `window.__bp?.runtimeVersion === '0.6.0'`,
+        expression: `window.__bp?.runtimeVersion === ${JSON.stringify(BP_VERSION)}`,
         returnByValue: true,
       })
       .catch(() => ({ result: { value: false } }));
@@ -89,6 +90,23 @@ export class PerceptionEngine {
   ): Promise<SnapshotResult> {
     const startTime = performance.now();
     await this.ensureInPageRuntime(pageSession);
+
+    // Optional virtual-scroll find: scroll container until target keyword mounts into DOM
+    if (options.scrollToFind) {
+      const scopeBinding = options.scopeRef ? this.getBinding(options.scopeRef) : undefined;
+      await pageSession
+        .send('Runtime.evaluate', {
+          expression: `window.__bp.scrollToFind(${JSON.stringify(options.scrollToFind)}, ${
+            scopeBinding ? scopeBinding.bpId : 'undefined'
+          })`,
+          awaitPromise: true,
+          returnByValue: true,
+        })
+        .catch(() => null);
+      if (!options.find) {
+        options = { ...options, find: options.scrollToFind };
+      }
+    }
 
     // Step 1: Run In-Page Framework & 5-Point Hit-Test Probe first (stamps data-bp-id on candidates)
     const probeEval = await pageSession.send<{ result?: { value?: InPageScanPayload } }>(
@@ -552,7 +570,7 @@ export class PerceptionEngine {
     return healedBinding;
   }
 
-  private async resolveOopIframeOffset(
+  public async resolveOopIframeOffset(
     parentPageSession: CdpSession,
     childSession: CdpSession
   ): Promise<{ x: number; y: number }> {
@@ -667,21 +685,27 @@ export class PerceptionEngine {
           backendNodeId: 0,
           tag: raw.tag,
           inputType: raw.inputType,
+          domId: raw.domId,
+          testId: raw.testId,
+          ordinal,
           role: raw.inferredRole,
           name: raw.name,
           value: raw.value,
           placeholder: raw.placeholder,
-          interactive: raw.interactive,
+          description: raw.description,
+          interactive: raw.interactive || Boolean(raw.triggers && raw.triggers.length > 0),
           interactiveSource: raw.interactiveSource,
+          ...(raw.triggers && raw.triggers.length > 0 ? { triggers: raw.triggers } : {}),
           box: adjustedBox,
           safePoint: adjustedSafePoint,
           inViewport: raw.inViewport,
           paintOrder: 0,
-          occluded: false,
+          occluded: Boolean(raw.occluded),
+          occludedBy: raw.occludedByDesc,
           states: raw.states,
           depth: raw.depth + 1,
           scrollable: raw.scrollable,
-          signature: `${raw.inferredRole}|${raw.name}|${raw.value ?? ''}|${JSON.stringify(raw.states)}`,
+          signature: `${raw.inferredRole}|${raw.name}|${raw.value ?? ''}|${JSON.stringify(raw.states)}|${(raw.triggers ?? []).join(',')}|${raw.occluded ? 'occ' : 'vis'}`,
         };
         outNodes.push(node);
         const binding: InternalNodeBinding = {

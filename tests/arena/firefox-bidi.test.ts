@@ -240,4 +240,26 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
     expect(r2.ok).toBe(true);
     expect((await session.assert({ visibleText: 'ENTERED_DETAIL:DOC-1002' })).passed).toBe(true);
   });
+
+  it('FX-10 (v0.7): Shadow DOM click, Cross-Realm Iframe <input> fill, Combo Keys (Control+K) & Conditional Wait in Firefox BiDi', async () => {
+    const snap = await session.observe({ full: true });
+
+    const shadowBtn = snap.nodes.find((n) => n.name === 'Shadow Approve')!;
+    expect(shadowBtn).toBeDefined();
+    expect(shadowBtn.occluded).toBe(false);
+    expect((await session.act({ op: 'click', ref: shadowBtn.ref })).ok).toBe(true);
+    expect((await session.assert({ visibleText: 'SHADOW_CLICKED_OK' })).passed).toBe(true);
+
+    expect((await session.act({ op: 'press', value: 'Control+K' })).ok).toBe(true);
+    expect((await session.assert({ visibleText: 'SHORTCUT_CTRL_K_OK' })).passed).toBe(true);
+
+    const iframeInput = snap.nodes.find((n) => n.name === 'Iframe Native Field')!;
+    expect(iframeInput).toBeDefined();
+    expect((await session.act({ op: 'fill', ref: iframeInput.ref, value: 'FX_CROSS_REALM' })).ok).toBe(true);
+    expect((await session.assert({ ref: iframeInput.ref, expectedValue: 'FX_CROSS_REALM' })).passed).toBe(true);
+
+    const jobBtn = snap.nodes.find((n) => n.name === 'Trigger Delayed Job')!;
+    await session.act({ op: 'click', ref: jobBtn.ref });
+    expect((await session.act({ op: 'wait', waitForText: 'DELAYED_JOB_FINISHED', timeoutMs: 4000 })).ok).toBe(true);
+  }, 15_000);
 });

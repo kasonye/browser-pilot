@@ -89,7 +89,9 @@ export interface SnapshotOptions {
   full?: boolean;
   scopeRef?: string;
   find?: string;
+  scrollToFind?: string;
   somPath?: string;
+  inlineImage?: boolean;
   includeNonInteractiveText?: boolean;
   maxNodes?: number;
   noFold?: boolean;

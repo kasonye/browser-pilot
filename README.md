@@ -54,7 +54,7 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
 ### 2. 4-Way Perception Fusion, First-Turn Gesture Introspection & Incremental Diffs
 - Merges **CDP `DOMSnapshot` (`paintOrders` Z-stacking)** + **`Accessibility.getFullAXTree`** + **C++ `DOMDebugger.getEventListeners` Subtree Introspection** + **In-Page Framework Probe** (detecting React `__reactProps$`/`__reactFiber$`, Vue 3 `_vei` & Vue 2, native `addEventListener`, and table `TBODY/TABLE` delegation).
 - **Zero-Guesswork Gesture Affordance Tags (`[dblclick-only]`, `[click/dblclick]`, `[rightclick-menu]`, `[hover-only]`)**: Explicitly surfaces double-click vs single-click row/card affordances in snapshots on Turn #1 (so agents never waste a failed `click` before trying `dblclick`), automatically upgrades accidental `click` calls on `[dblclick-only]` targets, and solves row safe-points that avoid nested inline Delete/Download buttons.
-- **6-Point Blink Hit-Test & Cross-Origin Iframe Matrix Alignment**: Automatically filters out background controls blocked by modal backdrops, shifts click coordinates to an unoccluded quadrant when a floating badge covers an element's center, and aligns viewport coordinates across both same-origin and out-of-process (`OOP`) iframes.
+- **6-Point Blink Hit-Test (Shadow DOM Piercing) & Cross-Origin Iframe Matrix Alignment**: Recursively pierces Open Shadow DOM (`deepElementFromPoint`) and cross-realm same-origin iframes, filters out background controls blocked by modal backdrops, shifts click coordinates to an unoccluded quadrant when a floating badge covers an element's center, and preserves live viewport offsets across out-of-process (`OOP`) iframes even after scrolling.
 - **Pattern-Aware Table Folding & Incremental Deltas (80%–90% Token Reduction)**: Collapses homogeneous middle rows of large data tables (preserving headers, sample rows, and post-table pagination controls; override via `--no-fold`), and emits compact **Incremental Structural Deltas** on in-page interactions.
 
 ### 3. Framework-Safe Physical Actuation, Portal Select & Self-Healing Batches
@@ -66,9 +66,9 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
 ### 4. Post-Action Causal Verification, Live Fault Chaos & UI Hygiene Scanner
 - **Zero Silent No-Ops (`NO_EFFECT`)**: Verifies every interactive action caused at least one causal signal (DOM mutation, value/URL/focus change, dialog, download, or outbound network request). Automatically performs one hydration-gap retry before reporting `NO_EFFECT`.
 - **Spinner & SSE-Immune Adaptive Quiescence**: Tracks causal non-streaming `fetch/XHR` requests + transient loading spinners (`[aria-busy="true"]`, `.spinner-border`, `.ant-spin-spinning`) + two-frame `requestAnimationFrame` DOM stability (`~32ms`), never hanging on persistent `EventSource` (SSE) or `WebSocket` connections.
-- **Full-Stack Error Sniffing & Zero-Token UI Smell Scanner**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, **HTTP 200 JSON Soft-API Errors**, and automatic `< 1.5ms` frontend rendering smell detection (`undefined` / `NaN` / `[object Object]` / `Invalid Date` template leaks, broken `<img>` assets, unintended horizontal page overflow, and overlapping buttons).
-- **Dual-Engine Live Network Mocking & Fault Chaos (`bp mock`)**: Dynamically intercept routes across both Chromium CDP and Firefox WebDriver BiDi to simulate `503` outages, network aborts, latency spikes, and `--once` single-shot transient failures for automatic retry verification—plus 1-command responsive mobile, dark-mode, offline, timezone, and locale emulation (`bp emulate`).
-- **Zero-Dependency Hardware-Accelerated Visual Diff, Dialog Policy & Production `.spec.ts` Synthesis (`v0.5`)**: Compare viewport baselines pixel-by-pixel inside the browser's own C++ `<canvas>` decoder (`< 10ms`, zero native `sharp`/`canvas` deps) with red-highlighted diff PNGs, pre-arm `confirm`/`prompt` dialog branches (`accept` / `dismiss` / `promptText`), assert completed file exports (`--downloaded "*.csv"`) & Web Vitals (`--max-cls`, `--max-api-ms`), and compile verified live trajectories into runnable Playwright `.spec.ts` suites.
+- **Full-Stack Error Sniffing & Zero-Token UI Smell Scanner**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, **HTTP 200 JSON Soft-API & GraphQL `errors[]` Errors** (with sensitive header redaction and monotonic ring-buffer checkpoints), full console/WebSocket inspection (`bp console`, `bp ws`), and automatic `< 1.5ms` frontend rendering smell detection (`undefined` / `NaN` / `[object Object]` / `Invalid Date` template leaks, broken `<img>` assets, unintended horizontal page overflow, and overlapping buttons).
+- **Scoped Dual-Engine Live Network Mocking & Fault Chaos (`bp mock`)**: Dynamically intercept only matching URL patterns across both Chromium CDP and Firefox WebDriver BiDi (zero overhead on static assets) to simulate `503` outages, network aborts, latency spikes, and `--once` single-shot transient failures—plus 1-command responsive mobile, dark-mode, offline, timezone, and locale emulation (`bp emulate`).
+- **CSP-Immune Pure-Node Visual Diff with Dynamic Masking, Conditional Waits, Combo Keys & Production `.spec.ts` Compiler (`v0.7`)**: Compare viewport baselines pixel-by-pixel using a zero-dependency pure Node.js PNG engine (`node:zlib`) immune to strict `img-src 'self'` CSPs with `--mask` dynamic region exclusion; wait locally on `--wait-text`/`--wait-hidden`/`--wait-url`/`--wait-response` and virtual-scroll `--scroll-find`; dispatch modifier combos (`Control+K`, `Shift+Tab`) and `(x, y)` Canvas clicks; stream SoM/diff screenshots as native MCP `image` blocks; and compile verified trajectories (with password redaction + `dialog`/`route` mocks) into runnable Playwright `.spec.ts` suites.
 
 ---
 
@@ -187,25 +187,30 @@ bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
 bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
 
 # 4-Way Perception & Set-of-Mark Visuals
-bp obs [--full] [--no-fold] [--scope <ref>] [--find <query>] [--som ./artifacts/som.webp] [-s <session>]
+bp obs [--full] [--no-fold] [--scope <ref>] [--find <query>] [--scroll-find <query>] [--som ./artifacts/som.webp] [-s <session>]
 
-# Single-Step Actuation & Guarded Micro-Batching
+# Single-Step Actuation, Combo Keys, Canvas Coords, Conditional Wait & Guarded Micro-Batching
 bp act click e12
+bp act click --x 320 --y 180
+bp act press "Control+K"
 bp act fill e5 "ORD-2026-0042" --submit
 bp act select e8 "Urgent Priority"
 bp act upload e42 ./sample.pdf
+bp act wait --wait-text "Report Ready" --timeout 15000
 bp batch '[{"op":"fill","ref":"e3","value":"alice"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
 
-# Live Network Fault Chaos, Visual Baselines, Dialogs, Full-Stack Assertions & Reports
+# Live Network Fault Chaos, Masked Visual Baselines, Dialogs, Console/WS Telemetry & Reports
 bp mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once
 bp unmock all
 bp dialog --dismiss
 bp dialog --accept --prompt "Duplicate order"
 bp baseline save checkout-ui
-bp baseline diff checkout-ui --out ./reports/diff.png
-bp assert --visible "Saved Successfully" --downloaded "*.csv" --visual-match checkout-ui --max-api-ms 1500 --max-cls 0.1 --no-errors --clean-ui
+bp baseline diff checkout-ui --mask e14,e18 --out ./reports/diff.png
+bp assert --visible "Saved Successfully" --downloaded "*.csv" --visual-match checkout-ui --mask e14 --max-api-ms 1500 --max-cls 0.1 --no-errors --clean-ui
 bp net --anomalies
 bp net --req <reqId>
+bp console --level warn
+bp ws --last 20
 bp handoff --message "Complete SSO/2FA in browser, then press Enter to continue"
 bp report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
 ```
@@ -232,7 +237,7 @@ Instead of polluting the model context with dozens of granular tools, `bp-mcp` e
 ```bash
 npm run build       # Bundle in-page micro-kernel + daemon + CLI + MCP + MV3 extension
 npm run typecheck   # Strict TypeScript compiler check
-npm test            # Run unit tests + 18-scenario Chromium CDP & 8-scenario Firefox BiDi Torture Suites
+npm test            # Run unit tests + 21-scenario Chromium CDP & 10-scenario Firefox BiDi Torture Suites
 ```
 
 ## License

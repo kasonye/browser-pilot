@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(rootDir, 'dist');
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+const versionDefine = { __BP_VERSION__: JSON.stringify(pkg.version) };
 
 fs.mkdirSync(distDir, { recursive: true });
 
@@ -17,6 +19,7 @@ const inpageBuild = await esbuild.build({
   globalName: '__bpRuntimeBootstrap',
   target: ['chrome120'],
   minify: true,
+  define: versionDefine,
 });
 
 const inpageCode = inpageBuild.outputFiles[0].text;
@@ -35,6 +38,7 @@ const commonNodeOptions = {
   target: ['node20'],
   sourcemap: true,
   external: ['ws'],
+  define: versionDefine,
 };
 
 await Promise.all([

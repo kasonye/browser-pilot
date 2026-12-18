@@ -25,6 +25,7 @@ const KEY_MAP: Record<string, KeySpec> = {
   Enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
   Tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
   Escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  Esc: { key: 'Escape', code: 'Escape', keyCode: 27 },
   Backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
   Delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
   Space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
@@ -36,7 +37,73 @@ const KEY_MAP: Record<string, KeySpec> = {
   End: { key: 'End', code: 'End', keyCode: 35 },
   PageUp: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
   PageDown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+  F1: { key: 'F1', code: 'F1', keyCode: 112 },
+  F2: { key: 'F2', code: 'F2', keyCode: 113 },
+  F5: { key: 'F5', code: 'F5', keyCode: 116 },
+  F12: { key: 'F12', code: 'F12', keyCode: 123 },
 };
+
+export interface ParsedKeyCombo {
+  modifiers: number; // CDP bitmask: Alt=1, Control=2, Meta=4, Shift=8
+  key: string;
+  code?: string;
+  keyCode: number;
+  text?: string;
+}
+
+/**
+ * Parses single keys ("Enter", "Escape", "a") and modifier combos
+ * ("Control+K", "Ctrl+Shift+P", "Shift+Tab", "Meta+A", "Alt+Enter").
+ */
+export function parseKeyCombo(raw: string): ParsedKeyCombo | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Support literal "+" key as well as combos like "Control+Shift+K"
+  const tokens = trimmed === '+' ? ['+'] : trimmed.split('+').map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  let modifiers = 0;
+  const mainToken = tokens[tokens.length - 1];
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const m = tokens[i].toLowerCase();
+    if (m === 'alt' || m === 'option') modifiers |= 1;
+    else if (m === 'control' || m === 'ctrl') modifiers |= 2;
+    else if (m === 'meta' || m === 'cmd' || m === 'command' || m === 'super') modifiers |= 4;
+    else if (m === 'shift') modifiers |= 8;
+  }
+
+  const directSpec = KEY_MAP[mainToken];
+  if (directSpec) {
+    return {
+      modifiers,
+      key: directSpec.key,
+      code: directSpec.code,
+      keyCode: directSpec.keyCode,
+      // Do not send char text when Ctrl/Alt/Meta shortcut is active
+      text: (modifiers & 7) === 0 ? directSpec.text : undefined,
+    };
+  }
+
+  if (mainToken.length === 1) {
+    const ch = mainToken;
+    const isLetter = /^[a-zA-Z]$/.test(ch);
+    const isDigit = /^[0-9]$/.test(ch);
+    const upper = ch.toUpperCase();
+    const effectiveKey =
+      isLetter && (modifiers & 8) === 0 && (modifiers & 7) !== 0 ? ch.toLowerCase() : ch;
+    const code = isLetter ? `Key${upper}` : isDigit ? `Digit${ch}` : undefined;
+    return {
+      modifiers,
+      key: effectiveKey,
+      code,
+      keyCode: upper.charCodeAt(0),
+      text: (modifiers & 7) === 0 ? effectiveKey : undefined,
+    };
+  }
+
+  return null;
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   '.pdf': 'application/pdf',
@@ -191,8 +258,15 @@ export class ActionActuator {
           break;
         }
         case 'wait': {
-          const ms = Math.min(10_000, Math.max(10, Number(cmd.value ?? 200)));
-          await new Promise((r) => setTimeout(r, ms));
+          const hasCondition = Boolean(
+            cmd.waitForText || cmd.waitForHidden || cmd.waitForUrl || cmd.waitForResponse
+          );
+          if (hasCondition) {
+            await this.waitForConditions(pageSession, telemetryCp, cmd);
+          } else {
+            const ms = Math.min(30_000, Math.max(10, Number(cmd.value ?? 200)));
+            await new Promise((r) => setTimeout(r, ms));
+          }
           break;
         }
         case 'eval': {
@@ -391,7 +465,7 @@ export class ActionActuator {
             valueMutatedDirectly = true;
           } else if (!syncInfo?.ok) {
             throw new BpError('INVALID_PARAMS', syncInfo?.reason ?? `Failed to ${cmd.op} ${cmd.ref}`);
-          } else if (syncInfo.previousValue !== syncInfo.currentValue) {
+          } else if (syncInfo.previousValue !== syncInfo.currentValue || syncInfo.currentValue === cmd.value) {
             valueMutatedDirectly = true;
           }
 
@@ -422,7 +496,33 @@ export class ActionActuator {
         case 'dblclick':
         case 'rightclick':
         case 'hover': {
-          if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
+          // Coordinate fallback mode (Canvas / WebGL / PDF / SVG / Map interactions without DOM ref)
+          if (!cmd.ref && typeof cmd.x === 'number' && typeof cmd.y === 'number') {
+            const pt = { x: cmd.x, y: cmd.y };
+            const timings = this.getTimings();
+            if (cmd.op === 'hover') {
+              if (timings.baseGlideMs > 0) {
+                await this.glideMouseTrajectory(pageSession, pt.x, pt.y, `hover (${pt.x},${pt.y})`);
+              }
+              await pageSession.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+              await sleepMs(timings.preClickPauseMs);
+            } else {
+              const button = cmd.op === 'rightclick' ? 'right' : 'left';
+              const clickCount = cmd.op === 'dblclick' ? 2 : 1;
+              await this.clickCoordinates(
+                pageSession,
+                pt.x,
+                pt.y,
+                button,
+                clickCount,
+                `${cmd.op} (${Math.round(pt.x)},${Math.round(pt.y)})`
+              );
+              await sleepMs(timings.postComponentPauseMs);
+            }
+            break;
+          }
+
+          if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref (or x, y coordinates)`);
           const binding = await resolvePrimary(cmd.ref);
           if (cmd.op !== 'hover') this.ensureNotDisabled(binding);
 
@@ -480,10 +580,25 @@ export class ActionActuator {
           break;
         }
         case 'scroll': {
+          if (cmd.scrollToFind) {
+            const containerBinding = cmd.ref ? await resolvePrimary(cmd.ref) : undefined;
+            const res = await pageSession.send<{
+              result?: { value?: { found: boolean; stepsScrolled: number; matchedText?: string } };
+            }>('Runtime.evaluate', {
+              expression: `window.__bp.scrollToFind(${JSON.stringify(cmd.scrollToFind)}, ${
+                containerBinding ? containerBinding.bpId : 'undefined'
+              })`,
+              awaitPromise: true,
+              returnByValue: true,
+            });
+            evalResult = res.result?.value;
+            scrolledDuringAct = true;
+            break;
+          }
           const dy = cmd.deltaY ?? (cmd.value === 'up' ? -450 : 450);
           const dx = cmd.deltaX ?? 0;
-          let x = 600;
-          let y = 450;
+          let x = cmd.x ?? 600;
+          let y = cmd.y ?? 450;
           if (cmd.ref) {
             const binding = await resolvePrimary(cmd.ref);
             x = Math.max(10, binding.node.box.x + binding.node.box.width / 2);
@@ -505,20 +620,33 @@ export class ActionActuator {
           break;
         }
         case 'drag': {
-          if (!cmd.ref || !cmd.targetRef) {
-            throw new BpError('INVALID_PARAMS', 'drag requires both ref (source) and targetRef (destination)');
+          let srcPt: { x: number; y: number };
+          let dstPt: { x: number; y: number };
+          if (
+            typeof cmd.x === 'number' &&
+            typeof cmd.y === 'number' &&
+            typeof cmd.targetX === 'number' &&
+            typeof cmd.targetY === 'number'
+          ) {
+            srcPt = { x: cmd.x, y: cmd.y };
+            dstPt = { x: cmd.targetX, y: cmd.targetY };
+          } else {
+            if (!cmd.ref || !cmd.targetRef) {
+              throw new BpError('INVALID_PARAMS', 'drag requires ref + targetRef (or x/y + targetX/targetY)');
+            }
+            const srcBinding = await resolvePrimary(cmd.ref);
+            const dstBinding = await this.resolveOrHealBinding(pageSession, cmd.targetRef);
+            resolvedDestTarget = toTargetMeta(dstBinding);
+            srcPt = await this.prepareClickCoordinates(pageSession, srcBinding);
+            dstPt = await this.prepareClickCoordinates(pageSession, dstBinding);
           }
-          const srcBinding = await resolvePrimary(cmd.ref);
-          const dstBinding = await this.resolveOrHealBinding(pageSession, cmd.targetRef);
-          resolvedDestTarget = toTargetMeta(dstBinding);
-          const srcPt = await this.prepareClickCoordinates(pageSession, srcBinding);
-          const dstPt = await this.prepareClickCoordinates(pageSession, dstBinding);
           await pageSession.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: srcPt.x, y: srcPt.y });
           await pageSession.send('Input.dispatchMouseEvent', {
             type: 'mousePressed',
             x: srcPt.x,
             y: srcPt.y,
             button: 'left',
+            buttons: 1,
             clickCount: 1,
           });
           await pageSession.send('Input.dispatchMouseEvent', {
@@ -538,6 +666,7 @@ export class ActionActuator {
             x: dstPt.x,
             y: dstPt.y,
             button: 'left',
+            buttons: 0,
             clickCount: 1,
           });
           break;
@@ -564,8 +693,9 @@ export class ActionActuator {
       (cmd.op === 'click' || cmd.op === 'dblclick' || cmd.op === 'fill' || cmd.op === 'select' || cmd.op === 'upload');
 
     // Post-Action Causal Verification: If zero effect detected on an interactive click/fill,
-    // cross React hydration/animation gap (65ms) and perform ONE automatic precision retry!
-    if (requiresEffect && signals.length === 0) {
+    // cross React hydration/animation gap (65ms) and perform ONE automatic precision retry
+    // (unless caller explicitly requested single-shot via noRetry)!
+    if (requiresEffect && signals.length === 0 && !cmd.noRetry) {
       retried = true;
       await new Promise((r) => setTimeout(r, 65));
       await performRawAction();
@@ -957,21 +1087,23 @@ export class ActionActuator {
       );
     }
 
-    // Apply OOP cross-origin iframe viewport offset when target lives in an out-of-process child frame
+    // Apply accurate live OOP cross-origin iframe viewport offset (safe even after iframe internal scroll!)
     let safePoint = info.safePoint;
     let rect = info.rect;
-    if (targetSession !== pageSession && binding.node.box && info.rect) {
-      const dx = binding.node.box.x - info.rect.x;
-      const dy = binding.node.box.y - info.rect.y;
-      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+    if (targetSession !== pageSession && info.rect) {
+      const oopOffset = await this.perception.resolveOopIframeOffset(pageSession, targetSession);
+      if (Math.abs(oopOffset.x) > 0.5 || Math.abs(oopOffset.y) > 0.5) {
         rect = {
-          x: info.rect.x + dx,
-          y: info.rect.y + dy,
+          x: Math.round((info.rect.x + oopOffset.x) * 10) / 10,
+          y: Math.round((info.rect.y + oopOffset.y) * 10) / 10,
           width: info.rect.width,
           height: info.rect.height,
         };
         if (safePoint) {
-          safePoint = { x: safePoint.x + dx, y: safePoint.y + dy };
+          safePoint = {
+            x: Math.round((safePoint.x + oopOffset.x) * 10) / 10,
+            y: Math.round((safePoint.y + oopOffset.y) * 10) / 10,
+          };
         }
       }
     }
@@ -999,18 +1131,102 @@ export class ActionActuator {
       y: (check.rect?.y ?? binding.node.box.y) + (check.rect?.height ?? binding.node.box.height) / 2,
     };
 
-    // Pre-flight CDP DOM.getNodeForLocation verification when backendNodeId is known in main frame
-    if (binding.backendNodeId > 0 && targetSession === pageSession) {
-      await pageSession
-        .send('DOM.getNodeForLocation', {
+    // Pre-flight CDP DOM.getNodeForLocation verification: catch compositor/dialog occlusions that appeared after scan
+    if (!this.mux.isBiDi && binding.backendNodeId > 0 && targetSession === pageSession) {
+      const hitRes = await pageSession
+        .send<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
           x: Math.round(pt.x),
           y: Math.round(pt.y),
           includeUserAgentShadowDOM: false,
         })
         .catch(() => null);
+      if (hitRes?.backendNodeId && hitRes.backendNodeId !== binding.backendNodeId) {
+        const hitNode = this.perception
+          .getLastNodes()
+          .find((n) => n.backendNodeId === hitRes.backendNodeId);
+        if (
+          hitNode &&
+          hitNode.ref !== binding.ref &&
+          (hitNode.role === 'dialog' || hitNode.role === 'alertdialog') &&
+          binding.node.parentRef !== hitNode.ref
+        ) {
+          throw new BpError(
+            'ELEMENT_OCCLUDED',
+            `Pre-flight hit-test at (${Math.round(pt.x)}, ${Math.round(pt.y)}) hit blocking ${hitNode.role} (${hitNode.ref}) instead of ${binding.ref}.`,
+            { suggestion: 'Close or interact with the active modal/dialog first.' }
+          );
+        }
+      }
     }
 
     return { x: pt.x, y: pt.y, scrolled: check.scrolled, rect: check.rect };
+  }
+
+  private async clickCoordinates(
+    pageSession: CdpSession,
+    x: number,
+    y: number,
+    button: 'left' | 'right',
+    clickCount: number,
+    hudLabel?: string,
+    rect?: { x: number; y: number; width: number; height: number }
+  ): Promise<void> {
+    const timings = this.getTimings();
+    const showHud = this.enableLiveHud || this.pace !== 'fast';
+
+    if (timings.baseGlideMs > 0 && hudLabel) {
+      await this.glideMouseTrajectory(pageSession, x, y, hudLabel, rect);
+      await sleepMs(timings.preClickPauseMs);
+      if (showHud) {
+        await this.emitHud(pageSession, x, y, hudLabel, rect, 'click');
+      }
+    } else {
+      if (showHud && hudLabel) {
+        void this.emitHud(pageSession, x, y, hudLabel, rect, 'click');
+      }
+      await pageSession.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x,
+        y,
+      });
+    }
+
+    if (this.mux.isBiDi && clickCount === 2) {
+      await pageSession.send('Input.dispatchMouseEvent', {
+        type: 'dblclick',
+        x,
+        y,
+        button,
+        clickCount: 2,
+      });
+      return;
+    }
+
+    for (let c = 1; c <= clickCount; c++) {
+      if (c > 1) {
+        await sleepMs(timings.pressHoldMs > 0 ? 40 : 0);
+        if (showHud && hudLabel) {
+          void this.emitHud(pageSession, x, y, hudLabel, rect, 'click');
+        }
+      }
+      await pageSession.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x,
+        y,
+        button,
+        buttons: button === 'left' ? 1 : 2,
+        clickCount: c,
+      });
+      await sleepMs(timings.pressHoldMs);
+      await pageSession.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x,
+        y,
+        button,
+        buttons: 0,
+        clickCount: c,
+      });
+    }
   }
 
   private async clickTarget(
@@ -1020,111 +1236,97 @@ export class ActionActuator {
     clickCount: number,
     hudLabel?: string
   ): Promise<boolean> {
-    const timings = this.getTimings();
-    const showHud = this.enableLiveHud || this.pace !== 'fast';
     const pt = await this.prepareClickCoordinates(pageSession, binding);
-
-    if (timings.baseGlideMs > 0 && hudLabel) {
-      await this.glideMouseTrajectory(pageSession, pt.x, pt.y, hudLabel, pt.rect);
-      await sleepMs(timings.preClickPauseMs);
-      if (showHud) {
-        await this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click');
-      }
-    } else {
-      if (showHud && hudLabel) {
-        void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click');
-      }
-      await pageSession.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: pt.x,
-        y: pt.y,
-      });
-    }
-
-    if (this.mux.isBiDi && clickCount === 2) {
-      await pageSession.send('Input.dispatchMouseEvent', {
-        type: 'dblclick',
-        x: pt.x,
-        y: pt.y,
-        button,
-        clickCount: 2,
-      });
-      return pt.scrolled;
-    }
-
-    for (let c = 1; c <= clickCount; c++) {
-      if (c > 1) {
-        await sleepMs(timings.pressHoldMs > 0 ? 40 : 0);
-        if (showHud && hudLabel) {
-          void this.emitHud(pageSession, pt.x, pt.y, hudLabel, pt.rect, 'click');
-        }
-      }
-      await pageSession.send('Input.dispatchMouseEvent', {
-        type: 'mousePressed',
-        x: pt.x,
-        y: pt.y,
-        button,
-        buttons: button === 'left' ? 1 : 2,
-        clickCount: c,
-      });
-      await sleepMs(timings.pressHoldMs);
-      await pageSession.send('Input.dispatchMouseEvent', {
-        type: 'mouseReleased',
-        x: pt.x,
-        y: pt.y,
-        button,
-        buttons: 0,
-        clickCount: c,
-      });
-    }
+    await this.clickCoordinates(pageSession, pt.x, pt.y, button, clickCount, hudLabel, pt.rect);
     return pt.scrolled;
   }
 
   private async dispatchKeyPress(pageSession: CdpSession, keyName: string): Promise<void> {
-    const spec = KEY_MAP[keyName];
-    if (spec) {
+    const parsed = parseKeyCombo(keyName);
+    if (!parsed) return;
+
+    const useRawKeyDown = Boolean(parsed.text) || (parsed.modifiers & 7) !== 0;
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: useRawKeyDown ? 'rawKeyDown' : 'keyDown',
+      modifiers: parsed.modifiers,
+      key: parsed.key,
+      ...(parsed.code ? { code: parsed.code } : {}),
+      windowsVirtualKeyCode: parsed.keyCode,
+      nativeVirtualKeyCode: parsed.keyCode,
+    });
+    if (parsed.text) {
       await pageSession.send('Input.dispatchKeyEvent', {
-        type: spec.text ? 'rawKeyDown' : 'keyDown',
-        key: spec.key,
-        code: spec.code,
-        windowsVirtualKeyCode: spec.keyCode,
-        nativeVirtualKeyCode: spec.keyCode,
+        type: 'char',
+        modifiers: parsed.modifiers,
+        text: parsed.text,
+        unmodifiedText: parsed.text,
+        key: parsed.key,
+        ...(parsed.code ? { code: parsed.code } : {}),
+        windowsVirtualKeyCode: parsed.keyCode,
       });
-      if (spec.text) {
-        await pageSession.send('Input.dispatchKeyEvent', {
-          type: 'char',
-          text: spec.text,
-          unmodifiedText: spec.text,
-          key: spec.key,
-          code: spec.code,
-          windowsVirtualKeyCode: spec.keyCode,
-        });
+    }
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      modifiers: parsed.modifiers,
+      key: parsed.key,
+      ...(parsed.code ? { code: parsed.code } : {}),
+      windowsVirtualKeyCode: parsed.keyCode,
+      nativeVirtualKeyCode: parsed.keyCode,
+    });
+  }
+
+  /**
+   * Conditional Wait Engine: polls locally at ~45ms intervals until ALL specified conditions
+   * (waitForText / waitForHidden / waitForUrl / waitForResponse) hold true, eliminating wasteful
+   * multi-turn LLM polling loops.
+   */
+  private async waitForConditions(
+    pageSession: CdpSession,
+    cp: TelemetryCheckpoint,
+    cmd: ActionCommand
+  ): Promise<void> {
+    const timeoutMs = Math.min(60_000, Math.max(200, cmd.timeoutMs ?? 15_000));
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() < deadline) {
+      let ok = true;
+
+      if (cmd.waitForResponse) {
+        if (!this.telemetry.hasCompletedResponseMatching(cp, cmd.waitForResponse)) {
+          ok = false;
+        }
       }
-      await pageSession.send('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: spec.key,
-        code: spec.code,
-        windowsVirtualKeyCode: spec.keyCode,
-        nativeVirtualKeyCode: spec.keyCode,
-      });
-      return;
+
+      if (ok && (cmd.waitForUrl || cmd.waitForText || cmd.waitForHidden)) {
+        const probe = await pageSession
+          .send<{ result?: { value?: { url: string; bodyText: string } } }>('Runtime.evaluate', {
+            expression: `({ url: location.href, bodyText: (document.body?.innerText || '').toLowerCase() })`,
+            returnByValue: true,
+          })
+          .catch(() => null);
+        const curUrl = probe?.result?.value?.url ?? '';
+        const bodyText = probe?.result?.value?.bodyText ?? '';
+
+        if (cmd.waitForUrl && !curUrl.includes(cmd.waitForUrl)) ok = false;
+        if (cmd.waitForText && !bodyText.includes(cmd.waitForText.toLowerCase())) ok = false;
+        if (cmd.waitForHidden && bodyText.includes(cmd.waitForHidden.toLowerCase())) ok = false;
+      }
+
+      if (ok) return;
+      await sleepMs(45);
     }
 
-    // Single printable character fallback
-    if (keyName.length === 1) {
-      const codePoint = keyName.toUpperCase().charCodeAt(0);
-      await pageSession.send('Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        key: keyName,
-        text: keyName,
-        windowsVirtualKeyCode: codePoint,
-      });
-      await pageSession.send('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: keyName,
-        windowsVirtualKeyCode: codePoint,
-      });
-    }
+    const unmet: string[] = [];
+    if (cmd.waitForText) unmet.push(`waitForText="${cmd.waitForText}"`);
+    if (cmd.waitForHidden) unmet.push(`waitForHidden="${cmd.waitForHidden}"`);
+    if (cmd.waitForUrl) unmet.push(`waitForUrl="${cmd.waitForUrl}"`);
+    if (cmd.waitForResponse) unmet.push(`waitForResponse="${cmd.waitForResponse}"`);
+
+    throw new BpError(
+      'CDP_TIMEOUT',
+      `Conditional wait timed out after ${timeoutMs}ms waiting for: ${unmet.join(', ')}`,
+      { suggestion: 'Increase timeoutMs or inspect the current page state via bp obs / bp net.' }
+    );
   }
 
   private async performFileUpload(
@@ -1180,21 +1382,23 @@ export class ActionActuator {
   private async capturePreBaseline(
     pageSession: CdpSession,
     ref?: string
-  ): Promise<{ url: string; mutationSeq: number; focusedBpId?: number; targetVal?: string }> {
+  ): Promise<{ url: string; mutationSeq: number; focusedBpId?: number; targetBpId?: number; targetVal?: string }> {
     const binding = ref ? this.perception.getBinding(ref) : undefined;
     const evalRes = await pageSession
       .send<{ result?: { value?: { url: string; mutationSeq: number; focusedBpId?: number } } }>(
         'Runtime.evaluate',
         {
-          expression: `({ url: location.href, mutationSeq: window.__bp ? window.__bp.mutationSeq : 0 })`,
+          expression: `({ url: location.href, mutationSeq: window.__bp ? window.__bp.mutationSeq : 0, focusedBpId: window.__bp?.getActiveFocusBpId?.() })`,
           returnByValue: true,
         }
       )
-      .catch(() => ({ result: { value: { url: '', mutationSeq: 0 } } }));
+      .catch(() => ({ result: { value: { url: '', mutationSeq: 0, focusedBpId: undefined } } }));
 
     return {
       url: evalRes.result?.value?.url ?? '',
       mutationSeq: evalRes.result?.value?.mutationSeq ?? 0,
+      focusedBpId: evalRes.result?.value?.focusedBpId,
+      targetBpId: binding?.bpId,
       targetVal: binding?.node.value,
     };
   }
@@ -1239,7 +1443,7 @@ export class ActionActuator {
 
   private async detectCausalSignals(
     pageSession: CdpSession,
-    baseline: { url: string; mutationSeq: number; targetVal?: string },
+    baseline: { url: string; mutationSeq: number; focusedBpId?: number; targetBpId?: number; targetVal?: string },
     cp: TelemetryCheckpoint,
     cmd: ActionCommand,
     scrolledDuringAct: boolean,
@@ -1257,19 +1461,46 @@ export class ActionActuator {
     }
 
     const postEval = await pageSession
-      .send<{ result?: { value?: { url: string; mutationSeq: number } } }>('Runtime.evaluate', {
-        expression: `({ url: location.href, mutationSeq: window.__bp ? window.__bp.mutationSeq : 0 })`,
+      .send<{ result?: { value?: { url: string; mutationSeq: number; focusedBpId?: number } } }>('Runtime.evaluate', {
+        expression: `({ url: location.href, mutationSeq: window.__bp ? window.__bp.mutationSeq : 0, focusedBpId: window.__bp?.getActiveFocusBpId?.() })`,
         returnByValue: true,
       })
-      .catch(() => ({ result: { value: { url: baseline.url, mutationSeq: baseline.mutationSeq } } }));
+      .catch(() => ({
+        result: { value: { url: baseline.url, mutationSeq: baseline.mutationSeq, focusedBpId: baseline.focusedBpId } },
+      }));
 
     const postUrl = postEval.result?.value?.url ?? baseline.url;
     const postSeq = postEval.result?.value?.mutationSeq ?? baseline.mutationSeq;
+    const postFocus = postEval.result?.value?.focusedBpId;
 
     if (postUrl !== baseline.url) signals.push('url_changed');
     if (postSeq > baseline.mutationSeq) signals.push('dom_mutated');
     if (valueMutatedDirectly) signals.push('value_changed');
     if (scrolledDuringAct) signals.push('scroll_changed');
+
+    // Meaningful focus_changed detection:
+    // - Always counts for keyboard navigation (press)
+    // - For clicks, counts if focus moved to an input/editable control OR programmatically shifted
+    //   away from the clicked button itself (preserving strict NO_EFFECT detection on dead buttons!)
+    if (postFocus !== undefined && postFocus !== baseline.focusedBpId) {
+      if (cmd.op === 'press') {
+        signals.push('focus_changed');
+      } else {
+        const clickedBinding = cmd.ref ? this.perception.getBinding(cmd.ref) : undefined;
+        const isInputLikeTarget =
+          clickedBinding !== undefined &&
+          (clickedBinding.node.tag === 'input' ||
+            clickedBinding.node.tag === 'textarea' ||
+            clickedBinding.node.tag === 'select' ||
+            clickedBinding.node.role === 'textbox' ||
+            clickedBinding.node.role === 'searchbox' ||
+            clickedBinding.node.role === 'combobox' ||
+            Boolean(clickedBinding.node.states.editable));
+        if (isInputLikeTarget || (baseline.targetBpId !== undefined && postFocus !== baseline.targetBpId)) {
+          signals.push('focus_changed');
+        }
+      }
+    }
 
     const delta = this.telemetry.collectDelta(cp);
     if (delta.causalRequests > 0) signals.push('network_triggered');

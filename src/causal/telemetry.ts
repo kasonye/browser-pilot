@@ -3,11 +3,13 @@ import path from 'node:path';
 import type { CdpSession } from '../cdp/multiplexer.js';
 import type {
   ConsoleAnomaly,
+  ConsoleLogEntry,
   DialogPolicy,
   NetworkAnomaly,
   NetworkRecord,
   SoftErrorRuleConfig,
   TelemetryDelta,
+  WebSocketFrameEntry,
 } from '../protocol/ipc.js';
 
 const DEFAULT_SUCCESS_CODES = new Set<string | number>([
@@ -25,33 +27,101 @@ const DEFAULT_SUCCESS_CODES = new Set<string | number>([
   'success',
 ]);
 
+const SENSITIVE_HEADER_KEYS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'x-auth-token',
+  'x-csrf-token',
+]);
+
+const SPECIFIC_ERROR_CODE_KEYS = new Set(['errcode', 'errorcode', 'retcode', 'error_code', 'err_code']);
+
+export function redactHeaderValue(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return trimmed;
+  const spaceIdx = trimmed.indexOf(' ');
+  if (spaceIdx > 0 && spaceIdx <= 12) {
+    const scheme = trimmed.slice(0, spaceIdx);
+    const token = trimmed.slice(spaceIdx + 1).trim();
+    if (token.length <= 8) return `${scheme} ***`;
+    return `${scheme} ***${token.slice(-4)}`;
+  }
+  if (trimmed.length <= 8) return '***';
+  return `***${trimmed.slice(-4)}`;
+}
+
+export function redactHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    out[k] = SENSITIVE_HEADER_KEYS.has(k.toLowerCase()) ? redactHeaderValue(String(v)) : String(v);
+  }
+  return out;
+}
+
+function compilePatternMatcher(pattern: string): (url: string) => boolean {
+  if (pattern === '*' || pattern === '**') return () => true;
+  if (pattern.includes('*')) {
+    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    const re = new RegExp(`^${escaped}$`, 'i');
+    return (url: string) => re.test(url);
+  }
+  return (url: string) => url.includes(pattern);
+}
+
 export interface TelemetryCheckpoint {
-  reqIndex: number;
-  consoleIndex: number;
-  downloadIndex: number;
+  reqSeq: number;
+  consoleSeq: number;
+  downloadSeq: number;
   timestamp: number;
+}
+
+interface SequencedNetworkEntry {
+  seq: number;
+  reqId: string;
+}
+
+interface SequencedConsoleAnomaly extends ConsoleAnomaly {
+  seq: number;
+}
+
+interface SequencedDownload {
+  seq: number;
+  guid: string;
+  suggestedFilename: string;
+  state: string;
+  filePath?: string;
 }
 
 /**
  * Full-Stack QA Telemetry Engine:
- * Passively intercepts Network (XHR/Fetch/Document), JSON Soft-Errors (HTTP 200 + error payload),
- * Console Errors, Uncaught Exceptions, JS Dialogs (preventing thread deadlocks), and File Downloads.
+ * Passively intercepts Network (XHR/Fetch/Document), JSON Soft-Errors (HTTP 200 + error payload
+ * & GraphQL errors[]), Console Logs/Errors, Uncaught Exceptions, WebSocket frames, JS Dialogs,
+ * and File Downloads — using monotonic sequence checkpoints immune to ring-buffer eviction.
  */
 export class TelemetryMonitor {
   private readonly requests = new Map<string, NetworkRecord>();
-  private readonly orderedReqIds: string[] = [];
-  private readonly consoleAnomalies: ConsoleAnomaly[] = [];
-  private readonly downloads: Array<{
-    guid: string;
-    suggestedFilename: string;
-    state: string;
-    filePath?: string;
-  }> = [];
+  private readonly orderedReqEntries: SequencedNetworkEntry[] = [];
+  private readonly consoleAnomalies: SequencedConsoleAnomaly[] = [];
+  private readonly consoleLogs: ConsoleLogEntry[] = [];
+  private readonly wsUrls = new Map<string, string>();
+  private readonly wsFrames: WebSocketFrameEntry[] = [];
+  private readonly downloads: SequencedDownload[] = [];
   private readonly pendingBodyInspections = new Set<Promise<void>>();
   private readonly boundSessions = new WeakSet<CdpSession>();
   private softErrorConfig: Required<SoftErrorRuleConfig>;
   private dialogPolicy?: DialogPolicy;
   public lastDialogText?: string;
+
+  private nextReqSeq = 1;
+  private nextConsoleSeq = 1;
+  private nextLogSeq = 1;
+  private nextDownloadSeq = 1;
+  private nextWsSeq = 1;
+  private readonly redirectCounts = new Map<string, number>();
 
   setDialogPolicy(policy?: DialogPolicy): void {
     this.dialogPolicy = policy;
@@ -71,12 +141,34 @@ export class TelemetryMonitor {
     };
   }
 
+  private pushConsoleLog(entry: Omit<ConsoleLogEntry, 'seq'>): void {
+    this.consoleLogs.push({ seq: this.nextLogSeq++, ...entry });
+    if (this.consoleLogs.length > 300) {
+      this.consoleLogs.shift();
+    }
+  }
+
+  private pushConsoleAnomaly(anomaly: ConsoleAnomaly): void {
+    this.consoleAnomalies.push({ seq: this.nextConsoleSeq++, ...anomaly });
+    if (this.consoleAnomalies.length > 300) {
+      this.consoleAnomalies.shift();
+    }
+  }
+
+  private pushWsFrame(entry: Omit<WebSocketFrameEntry, 'seq'>): void {
+    this.wsFrames.push({ seq: this.nextWsSeq++, ...entry });
+    if (this.wsFrames.length > 200) {
+      this.wsFrames.shift();
+    }
+  }
+
   attachRootSession(rootSession: CdpSession, downloadDir?: string): void {
     if (this.boundSessions.has(rootSession)) return;
     this.boundSessions.add(rootSession);
 
     rootSession.on('Browser.downloadWillBegin', (params: any) => {
       this.downloads.push({
+        seq: this.nextDownloadSeq++,
         guid: params.guid,
         suggestedFilename: params.suggestedFilename ?? 'download',
         state: 'inProgress',
@@ -118,9 +210,30 @@ export class TelemetryMonitor {
       const url: string = params.request?.url ?? '';
       if (url.startsWith('data:')) return;
 
+      // Preserve prior redirect hop under a distinct archived key instead of clobbering!
+      const existing = this.requests.get(reqId);
+      if (existing) {
+        const hop = (this.redirectCounts.get(reqId) ?? 0) + 1;
+        this.redirectCounts.set(reqId, hop);
+        const archivedId = `${reqId}#r${hop}`;
+        if (params.redirectResponse?.status) {
+          existing.status = params.redirectResponse.status;
+          existing.endTime = Date.now();
+          existing.durationMs = existing.endTime - existing.startTime;
+        }
+        existing.reqId = archivedId;
+        this.requests.set(archivedId, existing);
+        for (let i = this.orderedReqEntries.length - 1; i >= 0; i--) {
+          if (this.orderedReqEntries[i].reqId === reqId) {
+            this.orderedReqEntries[i].reqId = archivedId;
+            break;
+          }
+        }
+      }
+
       const resourceType: string = params.type ?? 'Other';
-      const headers: Record<string, string> = params.request?.headers ?? {};
-      const acceptHeader = (headers['Accept'] ?? headers['accept'] ?? '').toLowerCase();
+      const rawHeaders: Record<string, string> = params.request?.headers ?? {};
+      const acceptHeader = (rawHeaders['Accept'] ?? rawHeaders['accept'] ?? '').toLowerCase();
       const isStreaming =
         resourceType === 'EventSource' ||
         resourceType === 'WebSocket' ||
@@ -132,15 +245,15 @@ export class TelemetryMonitor {
         url,
         resourceType,
         startTime: Date.now(),
-        requestHeaders: headers,
+        requestHeaders: redactHeaders(rawHeaders),
         requestBody: params.request?.postData,
         isStreaming,
       };
       this.requests.set(reqId, rec);
-      this.orderedReqIds.push(reqId);
-      if (this.orderedReqIds.length > 500) {
-        const oldest = this.orderedReqIds.shift();
-        if (oldest) this.requests.delete(oldest);
+      this.orderedReqEntries.push({ seq: this.nextReqSeq++, reqId });
+      if (this.orderedReqEntries.length > 500) {
+        const oldest = this.orderedReqEntries.shift();
+        if (oldest) this.requests.delete(oldest.reqId);
       }
     });
 
@@ -196,23 +309,74 @@ export class TelemetryMonitor {
       };
     });
 
+    // Passive WebSocket frame telemetry for real-time SPA debugging
+    session.on('Network.webSocketCreated', (params: any) => {
+      if (params.requestId && params.url) {
+        this.wsUrls.set(String(params.requestId), String(params.url));
+      }
+    });
+
+    session.on('Network.webSocketFrameReceived', (params: any) => {
+      const reqId = String(params.requestId ?? '');
+      const payload = String(params.response?.payloadData ?? '').slice(0, 500);
+      this.pushWsFrame({
+        timestamp: Date.now(),
+        requestId: reqId,
+        url: this.wsUrls.get(reqId) ?? '',
+        direction: 'received',
+        payloadPreview: payload,
+      });
+    });
+
+    session.on('Network.webSocketFrameSent', (params: any) => {
+      const reqId = String(params.requestId ?? '');
+      const payload = String(params.response?.payloadData ?? '').slice(0, 500);
+      this.pushWsFrame({
+        timestamp: Date.now(),
+        requestId: reqId,
+        url: this.wsUrls.get(reqId) ?? '',
+        direction: 'sent',
+        payloadPreview: payload,
+      });
+    });
+
     session.on('Runtime.consoleAPICalled', (params: any) => {
-      const type: string = params.type;
-      if (type !== 'error' && type !== 'assert') return;
+      const rawType: string = params.type ?? 'log';
       const text = (params.args ?? [])
         .map((a: any) => a.value ?? a.description ?? '')
-        .filter(Boolean)
+        .filter((s: unknown) => s !== '' && s !== undefined && s !== null)
         .join(' ')
         .slice(0, 500);
       if (!text) return;
-      // Ignore noisy favicon 404 console message
       if (text.includes('favicon.ico')) return;
 
-      this.consoleAnomalies.push({
+      const frame = params.stackTrace?.callFrames?.[0];
+      const mappedLevel: ConsoleLogEntry['level'] =
+        rawType === 'warning'
+          ? 'warn'
+          : rawType === 'error' ||
+              rawType === 'warn' ||
+              rawType === 'info' ||
+              rawType === 'debug' ||
+              rawType === 'assert'
+            ? rawType
+            : 'log';
+
+      this.pushConsoleLog({
+        timestamp: Date.now(),
+        level: mappedLevel,
+        text,
+        url: frame?.url,
+        lineNumber: typeof frame?.lineNumber === 'number' ? frame.lineNumber + 1 : undefined,
+      });
+
+      if (rawType !== 'error' && rawType !== 'assert') return;
+
+      this.pushConsoleAnomaly({
         timestamp: Date.now(),
         level: 'error',
         text,
-        url: params.stackTrace?.callFrames?.[0]?.url,
+        url: frame?.url,
       });
     });
 
@@ -220,10 +384,18 @@ export class TelemetryMonitor {
       const details = params.exceptionDetails;
       const desc =
         details?.exception?.description ?? details?.text ?? 'Uncaught JavaScript Exception';
-      this.consoleAnomalies.push({
+      const text = String(desc).slice(0, 600);
+      this.pushConsoleLog({
         timestamp: Date.now(),
         level: 'uncaught',
-        text: String(desc).slice(0, 600),
+        text,
+        url: details?.url,
+        lineNumber: typeof details?.lineNumber === 'number' ? details.lineNumber + 1 : undefined,
+      });
+      this.pushConsoleAnomaly({
+        timestamp: Date.now(),
+        level: 'uncaught',
+        text,
         url: details?.url,
       });
     });
@@ -241,7 +413,12 @@ export class TelemetryMonitor {
 
       const dialogMsg = `[${params.type}:${shouldAccept ? 'accepted' : 'dismissed'}] ${params.message ?? ''}`;
       this.lastDialogText = dialogMsg;
-      this.consoleAnomalies.push({
+      this.pushConsoleLog({
+        timestamp: Date.now(),
+        level: 'dialog',
+        text: dialogMsg,
+      });
+      this.pushConsoleAnomaly({
         timestamp: Date.now(),
         level: 'dialog',
         text: dialogMsg,
@@ -256,12 +433,9 @@ export class TelemetryMonitor {
         .catch(() => {});
     });
 
-    // Note: Do NOT send deprecated Page.setDownloadBehavior here; modern Chromium uses
-    // Browser.setDownloadBehavior on rootSession, and calling Page.setDownloadBehavior cancels active downloads!
-    void downloadDir;
-
     session.on('Page.downloadWillBegin', (params: any) => {
       this.downloads.push({
+        seq: this.nextDownloadSeq++,
         guid: params.guid,
         suggestedFilename: params.suggestedFilename ?? 'download',
         state: 'inProgress',
@@ -275,6 +449,85 @@ export class TelemetryMonitor {
         found.state = params.state;
       }
     });
+  }
+
+  /**
+   * Evaluates a parsed HTTP 2xx JSON payload against Soft-API Error rules (including GraphQL errors[])
+   * while preventing false positives on normal entity DTOs such as { code: "USD", rate: 7.8 }.
+   */
+  public evaluateSoftErrorPayload(bodyText: string): { isSoftErr: boolean; errDetail: string; message: string } {
+    if (!bodyText || !bodyText.trimStart().startsWith('{')) {
+      return { isSoftErr: false, errDetail: '', message: '' };
+    }
+
+    let parsed: Record<string, any>;
+    try {
+      const raw = JSON.parse(bodyText);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { isSoftErr: false, errDetail: '', message: '' };
+      }
+      parsed = raw;
+    } catch {
+      return { isSoftErr: false, errDetail: '', message: '' };
+    }
+
+    let msgStr = '';
+    for (const msgKey of this.softErrorConfig.messageFields) {
+      const candidate = parsed[msgKey];
+      if (typeof candidate === 'string' && candidate.trim()) {
+        msgStr = candidate.trim();
+        break;
+      }
+      if (candidate && typeof candidate === 'object' && typeof candidate.message === 'string' && candidate.message.trim()) {
+        msgStr = candidate.message.trim();
+        break;
+      }
+    }
+
+    // 1. Explicit boolean failure flag: { success: false } / { ok: false }
+    for (const flagKey of this.softErrorConfig.successFlagFields) {
+      if (flagKey in parsed && parsed[flagKey] === false) {
+        return { isSoftErr: true, errDetail: `${flagKey}=false`, message: msgStr };
+      }
+    }
+
+    // 2. GraphQL errors array: { data: null, errors: [{ message: "..." }] }
+    if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      const firstErr = parsed.errors[0];
+      const gqlMsg =
+        typeof firstErr === 'string'
+          ? firstErr
+          : typeof firstErr?.message === 'string'
+            ? firstErr.message
+            : JSON.stringify(firstErr).slice(0, 120);
+      return {
+        isSoftErr: true,
+        errDetail: `errors[${parsed.errors.length}]`,
+        message: gqlMsg || msgStr,
+      };
+    }
+
+    // 3. Business error code fields (disambiguate generic `code` on entity DTOs like { code: "USD" })
+    const allowedSet = new Set(this.softErrorConfig.successCodes);
+    for (const codeKey of this.softErrorConfig.codeFields) {
+      if (codeKey in parsed && parsed[codeKey] !== null && parsed[codeKey] !== undefined) {
+        const val = parsed[codeKey];
+        if ((typeof val === 'number' || typeof val === 'string') && !allowedSet.has(val)) {
+          const isExplicitErrKey = SPECIFIC_ERROR_CODE_KEYS.has(codeKey.toLowerCase());
+          const isNumericErrorCode = typeof val === 'number' && (val < 0 || val >= 400);
+          const hasExplicitErrSignal = Boolean(msgStr) || isExplicitErrKey || isNumericErrorCode;
+          if (hasExplicitErrSignal) {
+            return {
+              isSoftErr: true,
+              errDetail: `${codeKey}=${JSON.stringify(val)}`,
+              message: msgStr,
+            };
+          }
+        }
+      }
+    }
+
+    return { isSoftErr: false, errDetail: '', message: '' };
   }
 
   private async inspectResponseBody(session: CdpSession, rec: NetworkRecord): Promise<void> {
@@ -295,7 +548,6 @@ export class TelemetryMonitor {
     }
 
     if (status >= 400) {
-      // Ignore harmless /favicon.ico 404
       if (status === 404 && rec.url.endsWith('/favicon.ico')) return;
       rec.anomaly = {
         reqId: rec.reqId,
@@ -311,62 +563,21 @@ export class TelemetryMonitor {
       return;
     }
 
-    // Soft API Error Sniffer on HTTP 2xx JSON payloads
-    if (!bodyText || (!bodyText.startsWith('{') && !bodyText.trimStart().startsWith('{'))) {
-      return;
-    }
-
-    try {
-      const parsed = JSON.parse(bodyText);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-
-      const allowedSet = new Set(this.softErrorConfig.successCodes);
-      let isSoftErr = false;
-      let errDetail = '';
-
-      for (const flagKey of this.softErrorConfig.successFlagFields) {
-        if (flagKey in parsed && parsed[flagKey] === false) {
-          isSoftErr = true;
-          errDetail = `${flagKey}=false`;
-          break;
-        }
-      }
-
-      if (!isSoftErr) {
-        for (const codeKey of this.softErrorConfig.codeFields) {
-          if (codeKey in parsed && parsed[codeKey] !== null && parsed[codeKey] !== undefined) {
-            const val = parsed[codeKey];
-            if ((typeof val === 'number' || typeof val === 'string') && !allowedSet.has(val)) {
-              isSoftErr = true;
-              errDetail = `${codeKey}=${JSON.stringify(val)}`;
-              break;
-            }
-          }
-        }
-      }
-
-      if (isSoftErr) {
-        let msgStr = '';
-        for (const msgKey of this.softErrorConfig.messageFields) {
-          if (typeof parsed[msgKey] === 'string' && parsed[msgKey].trim()) {
-            msgStr = parsed[msgKey].trim();
-            break;
-          }
-        }
-        rec.anomaly = {
-          reqId: rec.reqId,
-          method: rec.method,
-          url: rec.url,
-          status,
-          durationMs: rec.durationMs ?? 0,
-          kind: 'soft_api_error',
-          summary: `${rec.method} ${this.shortUrl(rec.url)} -> HTTP ${status} SOFT_ERROR (${errDetail}${msgStr ? `: "${msgStr}"` : ''})`,
-          requestBodyPreview: rec.requestBody?.slice(0, 300),
-          responseBodyPreview: bodyText.slice(0, 350),
-        };
-      }
-    } catch {
-      // non-JSON response
+    const soft = this.evaluateSoftErrorPayload(bodyText);
+    if (soft.isSoftErr) {
+      rec.anomaly = {
+        reqId: rec.reqId,
+        method: rec.method,
+        url: rec.url,
+        status,
+        durationMs: rec.durationMs ?? 0,
+        kind: 'soft_api_error',
+        summary: `${rec.method} ${this.shortUrl(rec.url)} -> HTTP ${status} SOFT_ERROR (${soft.errDetail}${
+          soft.message ? `: "${soft.message}"` : ''
+        })`,
+        requestBodyPreview: rec.requestBody?.slice(0, 300),
+        responseBodyPreview: bodyText.slice(0, 350),
+      };
     }
   }
 
@@ -382,28 +593,46 @@ export class TelemetryMonitor {
 
   createCheckpoint(): TelemetryCheckpoint {
     return {
-      reqIndex: this.orderedReqIds.length,
-      consoleIndex: this.consoleAnomalies.length,
-      downloadIndex: this.downloads.length,
+      reqSeq: this.nextReqSeq,
+      consoleSeq: this.nextConsoleSeq,
+      downloadSeq: this.nextDownloadSeq,
       timestamp: Date.now(),
     };
   }
 
   /**
    * Counts ONLY non-streaming causal requests started since checkpoint that are still in-flight.
-   * Completely immune to persistent SSE (EventSource) and WebSocket streams!
+   * Completely immune to persistent SSE / WebSocket streams AND 500-item ring buffer wraparound!
    */
   getActiveCausalInFlightCount(cp: TelemetryCheckpoint): number {
     let active = 0;
     const now = Date.now();
-    for (let i = cp.reqIndex; i < this.orderedReqIds.length; i++) {
-      const rec = this.requests.get(this.orderedReqIds[i]);
+    for (let i = this.orderedReqEntries.length - 1; i >= 0; i--) {
+      const entry = this.orderedReqEntries[i];
+      if (entry.seq < cp.reqSeq) break;
+      const rec = this.requests.get(entry.reqId);
       if (!rec || rec.isStreaming) continue;
       if (rec.endTime === undefined && now - rec.startTime < 8000) {
         active++;
       }
     }
     return active;
+  }
+
+  /**
+   * Checks whether a network response matching `pattern` completed since checkpoint `cp`.
+   */
+  hasCompletedResponseMatching(cp: TelemetryCheckpoint, pattern: string): NetworkRecord | undefined {
+    const matcher = compilePatternMatcher(pattern);
+    for (let i = this.orderedReqEntries.length - 1; i >= 0; i--) {
+      const entry = this.orderedReqEntries[i];
+      if (entry.seq < cp.reqSeq) break;
+      const rec = this.requests.get(entry.reqId);
+      if (rec && rec.endTime !== undefined && matcher(rec.url)) {
+        return rec;
+      }
+    }
+    return undefined;
   }
 
   async flushPendingBodyInspections(timeoutMs = 150): Promise<void> {
@@ -415,13 +644,13 @@ export class TelemetryMonitor {
   }
 
   collectDelta(cp: TelemetryCheckpoint): TelemetryDelta {
-    const newReqIds = this.orderedReqIds.slice(cp.reqIndex);
+    const newEntries = this.orderedReqEntries.filter((e) => e.seq >= cp.reqSeq);
     const networkAnomalies: NetworkAnomaly[] = [];
     const completedUrls: string[] = [];
     let causalRequests = 0;
 
-    for (const id of newReqIds) {
-      const rec = this.requests.get(id);
+    for (const entry of newEntries) {
+      const rec = this.requests.get(entry.reqId);
       if (!rec) continue;
       if (!rec.isStreaming) causalRequests++;
       if (rec.endTime !== undefined) {
@@ -432,11 +661,16 @@ export class TelemetryMonitor {
       }
     }
 
-    const consoleSlice = this.consoleAnomalies.slice(cp.consoleIndex);
-    const downloadSlice = this.downloads.slice(cp.downloadIndex);
+    const consoleSlice: ConsoleAnomaly[] = this.consoleAnomalies
+      .filter((c) => c.seq >= cp.consoleSeq)
+      .map(({ seq: _seq, ...rest }) => rest);
+
+    const downloadSlice = this.downloads
+      .filter((d) => d.seq >= cp.downloadSeq)
+      .map(({ seq: _seq, ...rest }) => rest);
 
     return {
-      totalRequests: newReqIds.length,
+      totalRequests: newEntries.length,
       causalRequests,
       completedUrls,
       networkAnomalies,
@@ -451,8 +685,8 @@ export class TelemetryMonitor {
       return single ? [single] : [];
     }
     const list: NetworkRecord[] = [];
-    for (let i = this.orderedReqIds.length - 1; i >= 0; i--) {
-      const rec = this.requests.get(this.orderedReqIds[i]);
+    for (let i = this.orderedReqEntries.length - 1; i >= 0; i--) {
+      const rec = this.requests.get(this.orderedReqEntries[i].reqId);
       if (!rec) continue;
       if (options?.anomaliesOnly && !rec.anomaly) continue;
       list.push(rec);
@@ -461,19 +695,40 @@ export class TelemetryMonitor {
     return list.reverse();
   }
 
+  inspectConsole(options?: { last?: number; level?: string }): ConsoleLogEntry[] {
+    const targetLevel = options?.level?.toLowerCase();
+    const filtered = targetLevel
+      ? this.consoleLogs.filter((c) => c.level === targetLevel)
+      : this.consoleLogs;
+    const limit = options?.last ?? 50;
+    return filtered.slice(-limit);
+  }
+
+  inspectWebSockets(options?: { last?: number; urlFilter?: string }): WebSocketFrameEntry[] {
+    const filter = options?.urlFilter?.toLowerCase();
+    const filtered = filter
+      ? this.wsFrames.filter((f) => f.url.toLowerCase().includes(filter))
+      : this.wsFrames;
+    const limit = options?.last ?? 50;
+    return filtered.slice(-limit);
+  }
+
   getAllAnomalies(): { network: NetworkAnomaly[]; console: ConsoleAnomaly[] } {
     const network: NetworkAnomaly[] = [];
-    for (const id of this.orderedReqIds) {
-      const rec = this.requests.get(id);
+    for (const entry of this.orderedReqEntries) {
+      const rec = this.requests.get(entry.reqId);
       if (rec?.anomaly) network.push(rec.anomaly);
     }
-    return { network, console: [...this.consoleAnomalies] };
+    return {
+      network,
+      console: this.consoleAnomalies.map(({ seq: _seq, ...rest }) => rest),
+    };
   }
 
   getSlowestApiRequest(): { url: string; method: string; durationMs: number } | undefined {
     let slowest: { url: string; method: string; durationMs: number } | undefined;
-    for (const id of this.orderedReqIds) {
-      const rec = this.requests.get(id);
+    for (const entry of this.orderedReqEntries) {
+      const rec = this.requests.get(entry.reqId);
       if (!rec || rec.isStreaming || rec.durationMs === undefined) continue;
       const isApi =
         rec.resourceType === 'XHR' ||
@@ -488,13 +743,19 @@ export class TelemetryMonitor {
   }
 
   getCompletedDownloads(): Array<{ guid: string; suggestedFilename: string; filePath?: string }> {
-    return this.downloads.filter((d) => d.state === 'completed');
+    return this.downloads
+      .filter((d) => d.state === 'completed')
+      .map(({ seq: _seq, state: _state, ...rest }) => rest);
   }
 
   clear(): void {
     this.requests.clear();
-    this.orderedReqIds.length = 0;
+    this.orderedReqEntries.length = 0;
+    this.redirectCounts.clear();
     this.consoleAnomalies.length = 0;
+    this.consoleLogs.length = 0;
+    this.wsUrls.clear();
+    this.wsFrames.length = 0;
     this.downloads.length = 0;
   }
 }

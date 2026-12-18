@@ -18,9 +18,30 @@ function compileUrlMatcher(pattern: string): (url: string) => boolean {
 }
 
 /**
+ * Converts active mock rules into minimal scoped CDP/BiDi Fetch urlPatterns so
+ * unrelated CSS/JS/images bypass interception completely with zero Node RTT overhead!
+ */
+export function buildScopedFetchPatterns(
+  rules: Iterable<Pick<MockRuleInput, 'urlPattern'>>
+): Array<{ urlPattern: string; requestStage: 'Request' }> {
+  const unique = new Set<string>();
+  for (const r of rules) {
+    const p = r.urlPattern.trim();
+    if (!p || p === '*' || p === '**') {
+      return [{ urlPattern: '*', requestStage: 'Request' }];
+    }
+    unique.add(p.includes('*') ? p : `*${p}*`);
+  }
+  if (unique.size === 0) {
+    return [{ urlPattern: '*', requestStage: 'Request' }];
+  }
+  return Array.from(unique).map((urlPattern) => ({ urlPattern, requestStage: 'Request' as const }));
+}
+
+/**
  * Dual-Engine Live Network Route & Fault Chaos Injector:
  * Works seamlessly across BOTH Chromium CDP (Fetch.*) and Firefox WebDriver BiDi (network.addIntercept).
- * Supports --once transient fault injection, latency delays, HTTP 4xx/5xx payloads, and hard network aborts.
+ * Uses scoped URL patterns so non-matching assets flow natively without round-tripping through Node.
  */
 export class NetworkMocker {
   private nextRuleNum = 1;
@@ -40,7 +61,7 @@ export class NetworkMocker {
       matcher: compileUrlMatcher(input.urlPattern),
     };
     this.rules.set(id, rule);
-    await this.ensureSessionInterception(pageSession);
+    await this.syncSessionInterception(pageSession);
     return this.toPublicInfo(rule);
   }
 
@@ -53,7 +74,6 @@ export class NetworkMocker {
       this.rules.delete(idOrAll);
       removed.push(idOrAll);
     } else {
-      // Also allow removing by urlPattern match
       for (const [k, r] of this.rules.entries()) {
         if (r.urlPattern === idOrAll) {
           this.rules.delete(k);
@@ -64,6 +84,8 @@ export class NetworkMocker {
 
     if (this.rules.size === 0) {
       await this.disableAllInterceptions();
+    } else {
+      await this.resyncAllEnabledSessions();
     }
     void pageSession;
     return removed;
@@ -75,7 +97,10 @@ export class NetworkMocker {
 
   async ensureSessionInterception(session: CdpSession): Promise<void> {
     if (this.rules.size === 0) return;
+    await this.syncSessionInterception(session);
+  }
 
+  private async syncSessionInterception(session: CdpSession): Promise<void> {
     if (!this.boundSessions.has(session)) {
       this.boundSessions.add(session);
       session.on('Fetch.requestPaused', (params: any) => {
@@ -83,13 +108,15 @@ export class NetworkMocker {
       });
     }
 
-    if (!this.enabledSessions.has(session)) {
-      this.enabledSessions.add(session);
-      await session
-        .send('Fetch.enable', {
-          patterns: [{ urlPattern: '*', requestStage: 'Request' }],
-        })
-        .catch(() => {});
+    this.enabledSessions.add(session);
+    const patterns = buildScopedFetchPatterns(this.rules.values());
+    await session.send('Fetch.enable', { patterns }).catch(() => {});
+  }
+
+  private async resyncAllEnabledSessions(): Promise<void> {
+    const patterns = buildScopedFetchPatterns(this.rules.values());
+    for (const s of Array.from(this.enabledSessions)) {
+      await s.send('Fetch.enable', { patterns }).catch(() => {});
     }
   }
 
@@ -121,8 +148,10 @@ export class NetworkMocker {
     }
 
     matchedRule.hitCount++;
+    let ruleExpired = false;
     if (matchedRule.times !== undefined && matchedRule.hitCount >= matchedRule.times) {
       this.rules.delete(matchedRule.id);
+      ruleExpired = true;
     }
 
     if (matchedRule.delayMs && matchedRule.delayMs > 0) {
@@ -159,6 +188,8 @@ export class NetworkMocker {
     } finally {
       if (this.rules.size === 0) {
         await this.disableAllInterceptions();
+      } else if (ruleExpired) {
+        await this.resyncAllEnabledSessions();
       }
     }
   }

@@ -114,6 +114,42 @@ export async function attachExistingBrowser(
     };
   }
 
+  if (params.mode === 'chrome-auto') {
+    const discovered = findDevToolsActivePortEndpoints();
+    if (discovered.length === 0) {
+      throw new BpError(
+        'ATTACH_FAILED',
+        'No active DevToolsActivePort found in local Chrome/Edge User Data directory.',
+        {
+          suggestion:
+            'In Chrome 144+, open chrome://inspect/#remote-debugging and enable "Allow remote debugging for this browser instance", or use the Browser-Pilot Chrome Extension.',
+        }
+      );
+    }
+
+    // Try all discovered endpoints in order (avoids failing on a stale Edge/Beta DevToolsActivePort file!)
+    let lastErr: unknown;
+    for (const candidateUrl of discovered) {
+      try {
+        const transport = await WebSocketTransport.connect(candidateUrl, 45_000);
+        const mux = new CdpMultiplexer(transport);
+        await mux.rootSession.send('Browser.getVersion', undefined, 10_000);
+        return {
+          mux,
+          wsUrl: candidateUrl,
+          detach: async () => {
+            await mux.close();
+          },
+        };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error
+      ? lastErr
+      : new BpError('ATTACH_FAILED', `Failed to attach to any discovered DevToolsActivePort endpoint.`);
+  }
+
   let wsUrl: string;
 
   if (params.mode === 'extension') {
@@ -128,24 +164,11 @@ export async function attachExistingBrowser(
       );
     }
     wsUrl = extensionRelayWsUrl;
-  } else if (params.mode === 'cdp-url') {
+  } else {
     if (!params.cdpUrl) {
       throw new BpError('INVALID_PARAMS', 'cdpUrl is required when mode is cdp-url');
     }
     wsUrl = await resolveCdpEndpoint(params.cdpUrl);
-  } else {
-    const discovered = findDevToolsActivePortEndpoints();
-    if (discovered.length === 0) {
-      throw new BpError(
-        'ATTACH_FAILED',
-        'No active DevToolsActivePort found in local Chrome/Edge User Data directory.',
-        {
-          suggestion:
-            'In Chrome 144+, open chrome://inspect/#remote-debugging and enable "Allow remote debugging for this browser instance", or use the Browser-Pilot Chrome Extension.',
-        }
-      );
-    }
-    wsUrl = discovered[0];
   }
 
   // Give user up to 45s to click "Allow" on Chrome 144+ security confirmation dialog

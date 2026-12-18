@@ -79,9 +79,124 @@ declare global {
   }
 }
 
+import { BP_VERSION } from '../protocol/version.js';
+
 const SOM_ROOT_ID = '__bp_som_overlay_root__';
 const HUD_ROOT_ID = '__bp_live_hud_root__';
-const BP_RUNTIME_VERSION = '0.6.0';
+const BP_RUNTIME_VERSION = BP_VERSION;
+
+function getOwnerWin(el: Element): Window {
+  return el.ownerDocument?.defaultView ?? window;
+}
+
+function isInputEl(el: Element | null | undefined): el is HTMLInputElement {
+  return Boolean(el && el.tagName === 'INPUT');
+}
+
+function isTextAreaEl(el: Element | null | undefined): el is HTMLTextAreaElement {
+  return Boolean(el && el.tagName === 'TEXTAREA');
+}
+
+function isSelectEl(el: Element | null | undefined): el is HTMLSelectElement {
+  return Boolean(el && el.tagName === 'SELECT');
+}
+
+function isLabelEl(el: Element | null | undefined): el is HTMLLabelElement {
+  return Boolean(el && el.tagName === 'LABEL');
+}
+
+function isOptionEl(el: Element | null | undefined): el is HTMLOptionElement {
+  return Boolean(el && el.tagName === 'OPTION');
+}
+
+function getComposedParent(el: Element): Element | null {
+  if (el.parentElement) return el.parentElement;
+  const root = el.getRootNode?.();
+  if (root && typeof (root as ShadowRoot).host !== 'undefined' && (root as ShadowRoot).host instanceof Element) {
+    return (root as ShadowRoot).host;
+  }
+  return null;
+}
+
+function isComposedDescendant(ancestor: Element, node: Node | null): boolean {
+  let cur: Node | null = node;
+  let hops = 0;
+  while (cur && hops < 128) {
+    if (cur === ancestor) return true;
+    if (cur.parentNode) {
+      cur = cur.parentNode;
+    } else if (typeof (cur as ShadowRoot).host !== 'undefined') {
+      cur = (cur as ShadowRoot).host;
+    } else {
+      break;
+    }
+    hops++;
+  }
+  return false;
+}
+
+function deepElementFromPoint(doc: Document, x: number, y: number): Element | null {
+  let cur = doc.elementFromPoint(x, y);
+  let depth = 0;
+  while (cur && cur.shadowRoot && typeof cur.shadowRoot.elementFromPoint === 'function' && depth < 16) {
+    const inner = cur.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === cur) break;
+    cur = inner;
+    depth++;
+  }
+  return cur;
+}
+
+function deepActiveElement(doc: Document): Element | null {
+  let cur: Element | null = doc.activeElement;
+  let depth = 0;
+  while (cur && depth < 16) {
+    if (cur.shadowRoot?.activeElement) {
+      cur = cur.shadowRoot.activeElement;
+      depth++;
+      continue;
+    }
+    if (cur.tagName === 'IFRAME') {
+      try {
+        const inner = (cur as HTMLIFrameElement).contentDocument?.activeElement;
+        if (inner && inner !== cur) {
+          cur = inner;
+          depth++;
+          continue;
+        }
+      } catch {
+        break;
+      }
+    }
+    break;
+  }
+  return cur;
+}
+
+function deepQueryByBpId(bpId: number, root: Document | ShadowRoot = document): Element | null {
+  const direct = root.querySelector(`[data-bp-id="${bpId}"]`);
+  if (direct) return direct;
+  const all = root.querySelectorAll('*');
+  for (let i = 0; i < all.length; i++) {
+    const el = all[i];
+    if (el.shadowRoot) {
+      const found = deepQueryByBpId(bpId, el.shadowRoot);
+      if (found) return found;
+    }
+    if (el.tagName === 'IFRAME') {
+      try {
+        const childDoc = (el as HTMLIFrameElement).contentDocument;
+        if (childDoc) {
+          const found = deepQueryByBpId(bpId, childDoc);
+          if (found) return found;
+        }
+      } catch {
+        // cross-origin iframe
+      }
+    }
+  }
+  return null;
+}
 
 const TRACKED_DOM_EVENTS = new Set([
   'click',
@@ -290,11 +405,22 @@ class BrowserPilotInPageRuntime {
     const ref = this.idToEl.get(bpId);
     const el = ref?.deref() ?? null;
     if (el && el.isConnected) return el;
-    const fallback = document.querySelector(`[data-bp-id="${bpId}"]`);
+    const fallback = deepQueryByBpId(bpId, document);
     if (fallback) {
       this.idToEl.set(bpId, new WeakRef(fallback));
     }
     return fallback;
+  }
+
+  public getActiveFocusBpId(): number | undefined {
+    const active = deepActiveElement(document);
+    if (!active || active === document.body || active === document.documentElement) {
+      return undefined;
+    }
+    if (active.ownerDocument && (active === active.ownerDocument.body || active === active.ownerDocument.documentElement)) {
+      if (!(active as HTMLElement).isContentEditable) return undefined;
+    }
+    return this.getOrAssignId(active);
   }
 
   private inspectFrameworkBinding(el: Element): {
@@ -602,14 +728,22 @@ class BrowserPilotInPageRuntime {
 
     const labelledBy = el.getAttribute('aria-labelledby')?.trim();
     if (labelledBy) {
+      const rootNode = el.getRootNode?.() as Document | ShadowRoot | undefined;
       const parts = labelledBy
         .split(/\s+/)
-        .map((id) => document.getElementById(id)?.textContent?.trim() ?? '')
+        .map(
+          (id) =>
+            (rootNode && typeof (rootNode as Document).getElementById === 'function'
+              ? (rootNode as Document).getElementById(id)
+              : null)?.textContent?.trim() ??
+            el.ownerDocument?.getElementById(id)?.textContent?.trim() ??
+            ''
+        )
         .filter(Boolean);
       if (parts.length > 0) return parts.join(' ');
     }
 
-    if (el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) {
+    if (isInputEl(el) || isSelectEl(el) || isTextAreaEl(el)) {
       if (el.labels && el.labels.length > 0) {
         const labelText = Array.from(el.labels)
           .map((l) => l.textContent?.trim() ?? '')
@@ -617,7 +751,7 @@ class BrowserPilotInPageRuntime {
           .join(' ');
         if (labelText) return labelText;
       }
-      if (el instanceof HTMLInputElement && (el.type === 'submit' || el.type === 'button') && el.value) {
+      if (isInputEl(el) && (el.type === 'submit' || el.type === 'button') && el.value) {
         return el.value.trim();
       }
     }
@@ -701,13 +835,13 @@ class BrowserPilotInPageRuntime {
     for (const pt of samplePoints) {
       const localX = pt.x - frameOffset.x;
       const localY = pt.y - frameOffset.y;
-      const hit = ownerDoc.elementFromPoint(localX, localY);
+      const hit = deepElementFromPoint(ownerDoc, localX, localY);
       if (!hit) continue;
 
-      if (hit === el || el.contains(hit) || hit.contains(el)) {
+      if (hit === el || isComposedDescendant(el, hit) || isComposedDescendant(hit, el)) {
         // Also verify if inside iframe that top-level document doesn't occlude the iframe at (pt.x, pt.y)
         if (ownerDoc !== document) {
-          const topHit = document.elementFromPoint(pt.x, pt.y);
+          const topHit = deepElementFromPoint(document, pt.x, pt.y);
           if (topHit && topHit.tagName !== 'IFRAME' && !topHit.querySelector('iframe')) {
             blockerEl = topHit;
             continue;
@@ -717,11 +851,11 @@ class BrowserPilotInPageRuntime {
         const roundedPt = { x: Math.round(pt.x * 10) / 10, y: Math.round(pt.y * 10) / 10 };
 
         // If el is a row/card/container, avoid aiming at nested buttons/checkboxes/links when a clean cell surface exists!
-        if (isContainerEl && hit !== el && el.contains(hit)) {
+        if (isContainerEl && hit !== el && isComposedDescendant(el, hit)) {
           const nestedInteractive = hit.closest(
             'button, a[href], input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]'
           );
-          if (nestedInteractive && nestedInteractive !== el && el.contains(nestedInteractive)) {
+          if (nestedInteractive && nestedInteractive !== el && isComposedDescendant(el, nestedInteractive)) {
             fallbackValidPt = fallbackValidPt ?? roundedPt;
             continue;
           }
@@ -780,7 +914,7 @@ class BrowserPilotInPageRuntime {
     const nodes: RawProbedNode[] = [];
     let activeModalBpId: number | undefined;
     let focusedBpId: number | undefined;
-    const activeEl = document.activeElement;
+    const activeEl = deepActiveElement(document);
 
     const visitRoot = (
       root: Document | ShadowRoot,
@@ -929,7 +1063,7 @@ class BrowserPilotInPageRuntime {
             el.classList.contains('is-loading');
           if (disabled) states.disabled = true;
 
-          if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+          if (isInputEl(el) && (el.type === 'checkbox' || el.type === 'radio')) {
             states.checked = el.indeterminate ? 'mixed' : el.checked;
           } else if (el.hasAttribute('aria-checked')) {
             const ac = el.getAttribute('aria-checked');
@@ -942,7 +1076,7 @@ class BrowserPilotInPageRuntime {
             states.expanded = (el as HTMLDetailsElement).open;
           }
 
-          if (el instanceof HTMLOptionElement) {
+          if (isOptionEl(el)) {
             states.selected = el.selected;
           } else if (el.getAttribute('aria-selected') === 'true') {
             states.selected = true;
@@ -954,7 +1088,7 @@ class BrowserPilotInPageRuntime {
           if (
             el.getAttribute('aria-invalid') === 'true' ||
             el.classList.contains('is-invalid') ||
-            (el instanceof HTMLInputElement && !el.validity.valid && el.value.length > 0)
+            (isInputEl(el) && !el.validity.valid && el.value.length > 0)
           ) {
             states.invalid = true;
           }
@@ -965,13 +1099,13 @@ class BrowserPilotInPageRuntime {
           if (isContentEditable) states.editable = true;
 
           let value: string | undefined;
-          if (el instanceof HTMLInputElement) {
+          if (isInputEl(el)) {
             if (el.type !== 'button' && el.type !== 'submit' && el.type !== 'checkbox' && el.type !== 'radio') {
               value = el.type === 'password' && el.value ? '********' : el.value;
             }
-          } else if (el instanceof HTMLTextAreaElement) {
+          } else if (isTextAreaEl(el)) {
             value = el.value;
-          } else if (el instanceof HTMLSelectElement) {
+          } else if (isSelectEl(el)) {
             const selectedOpt = el.selectedOptions?.[0];
             value = selectedOpt ? selectedOpt.text.trim() || el.value : el.value;
           } else if (isContentEditable) {
@@ -1219,11 +1353,13 @@ class BrowserPilotInPageRuntime {
 
     const beforeRect = el.getBoundingClientRect();
     let scrolled = false;
+    const ownerDoc = el.ownerDocument || document;
+    const ownerWin = ownerDoc.defaultView || window;
 
-    // Scroll nearest scrollable containers explicitly (critical for virtualized tables / modals)
-    let parent = el.parentElement;
-    while (parent && parent !== document.body && parent !== document.documentElement) {
-      const st = getComputedStyle(parent);
+    // Scroll nearest scrollable containers explicitly (crossing Shadow DOM host boundaries too!)
+    let parent = getComposedParent(el);
+    while (parent && parent !== ownerDoc.body && parent !== ownerDoc.documentElement) {
+      const st = ownerWin.getComputedStyle(parent);
       if (parent.scrollHeight > parent.clientHeight + 4 && /(auto|scroll|overlay)/.test(st.overflowY)) {
         const pRect = parent.getBoundingClientRect();
         const elRect = el.getBoundingClientRect();
@@ -1233,7 +1369,7 @@ class BrowserPilotInPageRuntime {
           scrolled = true;
         }
       }
-      parent = parent.parentElement;
+      parent = getComposedParent(parent);
     }
 
     const midRect = el.getBoundingClientRect();
@@ -1249,7 +1385,6 @@ class BrowserPilotInPageRuntime {
       scrolled = true;
     }
 
-    const ownerDoc = el.ownerDocument || document;
     let frameOffset = { x: 0, y: 0 };
     if (ownerDoc !== document) {
       const iframes = document.querySelectorAll('iframe');
@@ -1285,6 +1420,126 @@ class BrowserPilotInPageRuntime {
   }
 
   /**
+   * Virtual-List / Long-Page Semantic Scroll-To-Find:
+   * Steps through a scrollable container (or document) in 1 single RPC until matching text
+   * mounts into the DOM (ideal for TanStack Virtual / AG Grid / infinite lists).
+   */
+  public async scrollToFind(
+    query: string,
+    containerBpId?: number,
+    maxSteps = 25
+  ): Promise<{
+    found: boolean;
+    stepsScrolled: number;
+    scrolledToEnd: boolean;
+    matchedBpId?: number;
+    matchedText?: string;
+  }> {
+    const needle = query.trim().toLowerCase();
+    if (!needle) {
+      return { found: false, stepsScrolled: 0, scrolledToEnd: false };
+    }
+
+    let container: Element | null = containerBpId ? this.getElementById(containerBpId) : null;
+    if (!container) {
+      // Pick the tallest scrollable sub-container if any exists, otherwise scrollingElement
+      let best: Element | null = null;
+      let bestRange = 0;
+      const all = document.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const cand = all[i];
+        if (cand === document.body || cand === document.documentElement) continue;
+        const range = cand.scrollHeight - cand.clientHeight;
+        if (range > 40) {
+          const oy = getComputedStyle(cand).overflowY;
+          if (/(auto|scroll|overlay)/.test(oy) && range > bestRange) {
+            bestRange = range;
+            best = cand;
+          }
+        }
+      }
+      container = best ?? document.scrollingElement ?? document.documentElement;
+    }
+
+    const waitTwoFrames = () =>
+      new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+
+    const searchIn = (root: Element): { bpId: number; text: string } | null => {
+      const scanRoot = root === document.documentElement ? document.body ?? root : root;
+      const walker = document.createTreeWalker(scanRoot, NodeFilter.SHOW_ELEMENT);
+      let node: Node | null = walker.currentNode;
+      while (node) {
+        if (node instanceof Element && node.id !== SOM_ROOT_ID && node.id !== HUD_ROOT_ID) {
+          const st = getComputedStyle(node);
+          if (st.display !== 'none' && st.visibility !== 'hidden') {
+            let direct = '';
+            for (let i = 0; i < node.childNodes.length; i++) {
+              if (node.childNodes[i].nodeType === 3) direct += node.childNodes[i].nodeValue ?? '';
+            }
+            const label = (
+              node.getAttribute('aria-label') ||
+              node.getAttribute('title') ||
+              direct ||
+              (isInputEl(node) ? node.value : '')
+            )
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (label && label.toLowerCase().includes(needle)) {
+              const r = node.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                const bpId = this.getOrAssignId(node);
+                node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+                return { bpId, text: label.slice(0, 120) };
+              }
+            }
+          }
+        }
+        node = walker.nextNode();
+      }
+      return null;
+    };
+
+    const initialHit = searchIn(container);
+    if (initialHit) {
+      return {
+        found: true,
+        stepsScrolled: 0,
+        scrolledToEnd: false,
+        matchedBpId: initialHit.bpId,
+        matchedText: initialHit.text,
+      };
+    }
+
+    let steps = 0;
+    let scrolledToEnd = false;
+    for (let s = 0; s < maxSteps; s++) {
+      const prevTop = container.scrollTop;
+      const stepPx = Math.max(120, Math.round((container.clientHeight || window.innerHeight || 600) * 0.78));
+      container.scrollTop = prevTop + stepPx;
+      container.dispatchEvent(new Event('scroll', { bubbles: false }));
+      steps++;
+      await waitTwoFrames();
+
+      const hit = searchIn(container);
+      if (hit) {
+        return {
+          found: true,
+          stepsScrolled: steps,
+          scrolledToEnd: false,
+          matchedBpId: hit.bpId,
+          matchedText: hit.text,
+        };
+      }
+      if (Math.abs(container.scrollTop - prevTop) < 2) {
+        scrolledToEnd = true;
+        break;
+      }
+    }
+
+    return { found: false, stepsScrolled: steps, scrolledToEnd };
+  }
+
+  /**
    * Framework-safe value synchronization defeating React _valueTracker, Vue v-model,
    * and Rich-Text Editor (TinyMCE / Quill) instance state traps.
    */
@@ -1303,8 +1558,8 @@ class BrowserPilotInPageRuntime {
     const roleAttr = el.getAttribute('role')?.toLowerCase();
     const hasPopup = el.getAttribute('aria-haspopup')?.toLowerCase();
     if (
-      !(el instanceof HTMLSelectElement) &&
-      !(el instanceof HTMLInputElement && el.type !== 'button' && !roleAttr) &&
+      !isSelectEl(el) &&
+      !(isInputEl(el) && el.type !== 'button' && !roleAttr) &&
       (roleAttr === 'combobox' ||
         hasPopup === 'listbox' ||
         hasPopup === 'menu' ||
@@ -1316,12 +1571,12 @@ class BrowserPilotInPageRuntime {
     }
 
     // Auto-forward <label for="..."> or wrapper container to its underlying form control
-    if (el instanceof HTMLLabelElement && el.control) {
+    if (isLabelEl(el) && el.control) {
       el = el.control;
     } else if (
-      !(el instanceof HTMLInputElement) &&
-      !(el instanceof HTMLTextAreaElement) &&
-      !(el instanceof HTMLSelectElement) &&
+      !isInputEl(el) &&
+      !isTextAreaEl(el) &&
+      !isSelectEl(el) &&
       !(el as HTMLElement).isContentEditable
     ) {
       const nestedInput = el.querySelector('input:not([type="hidden"]), textarea, select');
@@ -1331,7 +1586,7 @@ class BrowserPilotInPageRuntime {
     (el as HTMLElement).focus();
 
     // Rich-text editor instance direct API probe (TinyMCE / Quill)
-    const winAny = window as any;
+    const winAny = getOwnerWin(el) as any;
     const parentWinAny = window.parent as any;
     if (el.id && winAny.tinymce?.get?.(el.id)) {
       const ed = winAny.tinymce.get(el.id);
@@ -1355,9 +1610,12 @@ class BrowserPilotInPageRuntime {
       return { ok: true, previousValue: prev, currentValue: value };
     }
 
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    if (isInputEl(el) || isTextAreaEl(el)) {
       const previousValue = el.value;
-      const proto = el instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      const ownerWin = getOwnerWin(el) as any;
+      const proto = isTextAreaEl(el)
+        ? ownerWin.HTMLTextAreaElement?.prototype ?? window.HTMLTextAreaElement.prototype
+        : ownerWin.HTMLInputElement?.prototype ?? window.HTMLInputElement.prototype;
       const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
 
       if (nativeSetter) {
@@ -1390,7 +1648,7 @@ class BrowserPilotInPageRuntime {
       return { ok: true, previousValue, currentValue: el.value };
     }
 
-    if (el instanceof HTMLSelectElement) {
+    if (isSelectEl(el)) {
       const previousValue = el.value;
       let matchedOpt: HTMLOptionElement | undefined;
       for (const opt of Array.from(el.options)) {
@@ -1415,7 +1673,9 @@ class BrowserPilotInPageRuntime {
         };
       }
 
-      const nativeSelectSetter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
+      const ownerWin = getOwnerWin(el) as any;
+      const selectProto = ownerWin.HTMLSelectElement?.prototype ?? window.HTMLSelectElement.prototype;
+      const nativeSelectSetter = Object.getOwnPropertyDescriptor(selectProto, 'value')?.set;
       const tracker = (el as any)._valueTracker;
       if (tracker && typeof tracker.setValue === 'function') {
         tracker.setValue(previousValue);
@@ -1468,12 +1728,12 @@ class BrowserPilotInPageRuntime {
     let el = this.getElementById(bpId);
     if (!el) return { ok: false, reason: 'Target element detached from DOM' };
 
-    if (el instanceof HTMLLabelElement && el.control) {
+    if (isLabelEl(el) && el.control) {
       el = el.control;
     } else if (
-      !(el instanceof HTMLInputElement) &&
-      !(el instanceof HTMLTextAreaElement) &&
-      !(el instanceof HTMLSelectElement) &&
+      !isInputEl(el) &&
+      !isTextAreaEl(el) &&
+      !isSelectEl(el) &&
       !(el as HTMLElement).isContentEditable
     ) {
       const nestedInput = el.querySelector('input:not([type="hidden"]), textarea, select');
@@ -1484,7 +1744,7 @@ class BrowserPilotInPageRuntime {
     const atomicTypes = new Set(['date', 'datetime-local', 'month', 'time', 'week', 'color', 'range', 'file']);
 
     // Delegate non-streamable controls (select, custom combobox, TinyMCE/Quill, date/color inputs) to atomic syncValue
-    const winAny = window as any;
+    const winAny = getOwnerWin(el) as any;
     const isRichApi =
       (el.id && winAny.tinymce?.get?.(el.id)) ||
       (el as any).__quill ||
@@ -1492,19 +1752,19 @@ class BrowserPilotInPageRuntime {
 
     if (
       isRichApi ||
-      el instanceof HTMLSelectElement ||
-      (el instanceof HTMLInputElement && atomicTypes.has((el.type || 'text').toLowerCase()))
+      isSelectEl(el) ||
+      (isInputEl(el) && atomicTypes.has((el.type || 'text').toLowerCase()))
     ) {
       return this.syncValue(bpId, value);
     }
 
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    if (isInputEl(el) || isTextAreaEl(el)) {
       el.focus();
       const initialPreviousValue = el.value;
-      const proto =
-        el instanceof HTMLTextAreaElement
-          ? window.HTMLTextAreaElement.prototype
-          : window.HTMLInputElement.prototype;
+      const ownerWin = getOwnerWin(el) as any;
+      const proto = isTextAreaEl(el)
+        ? ownerWin.HTMLTextAreaElement?.prototype ?? window.HTMLTextAreaElement.prototype
+        : ownerWin.HTMLInputElement?.prototype ?? window.HTMLInputElement.prototype;
       const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
       const tracker = (el as any)._valueTracker;
 
@@ -1627,7 +1887,7 @@ class BrowserPilotInPageRuntime {
 
     // Check if element itself or child is <input type="file">
     const fileInput =
-      el instanceof HTMLInputElement && el.type === 'file'
+      isInputEl(el) && el.type === 'file'
         ? el
         : (el.querySelector('input[type="file"]') as HTMLInputElement | null);
 
@@ -1797,28 +2057,41 @@ class BrowserPilotInPageRuntime {
   ): { x: number; y: number; rect: { x: number; y: number; width: number; height: number }; isNativeSelect: boolean } | null {
     let el = this.getElementById(bpId);
     if (!el) return null;
-    if (el instanceof HTMLLabelElement && el.control) {
+    if (isLabelEl(el) && el.control) {
       el = el.control;
     } else if (
-      !(el instanceof HTMLInputElement) &&
-      !(el instanceof HTMLTextAreaElement) &&
-      !(el instanceof HTMLSelectElement) &&
+      !isInputEl(el) &&
+      !isTextAreaEl(el) &&
+      !isSelectEl(el) &&
       !(el as HTMLElement).isContentEditable
     ) {
       const nested = el.querySelector('input:not([type="hidden"]), textarea, select');
       if (nested) el = nested;
     }
     const r = el.getBoundingClientRect();
+    let frameOffset = { x: 0, y: 0 };
+    const ownerDoc = el.ownerDocument || document;
+    if (ownerDoc !== document) {
+      const iframes = document.querySelectorAll('iframe');
+      for (const ifr of Array.from(iframes)) {
+        try {
+          if (ifr.contentDocument === ownerDoc) {
+            const ir = ifr.getBoundingClientRect();
+            frameOffset = { x: ir.left + ifr.clientLeft, y: ir.top + ifr.clientTop };
+            break;
+          }
+        } catch {
+          // cross-origin
+        }
+      }
+    }
     const rect = {
-      x: Math.round(r.left * 10) / 10,
-      y: Math.round(r.top * 10) / 10,
+      x: Math.round((r.left + frameOffset.x) * 10) / 10,
+      y: Math.round((r.top + frameOffset.y) * 10) / 10,
       width: Math.round(r.width * 10) / 10,
       height: Math.round(r.height * 10) / 10,
     };
-    const isTextLike =
-      el instanceof HTMLInputElement ||
-      el instanceof HTMLTextAreaElement ||
-      (el as HTMLElement).isContentEditable;
+    const isTextLike = isInputEl(el) || isTextAreaEl(el) || (el as HTMLElement).isContentEditable;
     // Humans click slightly left-of-center inside text inputs, and center on selects/buttons
     const clickX = isTextLike
       ? rect.x + Math.min(42, Math.max(14, rect.width * 0.28))
@@ -1828,7 +2101,7 @@ class BrowserPilotInPageRuntime {
       x: Math.round(clickX),
       y: Math.round(clickY),
       rect,
-      isNativeSelect: el instanceof HTMLSelectElement,
+      isNativeSelect: isSelectEl(el),
     };
   }
 

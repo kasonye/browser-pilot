@@ -32,6 +32,7 @@ export const DEFAULT_EXT_RELAY_PORT = Number(process.env.BP_EXT_PORT ?? 19222);
  */
 export class DaemonServer {
   private readonly sessions = new Map<string, BrowserSession>();
+  private readonly sessionLocks = new Map<string, Promise<unknown>>();
   private ipcServer?: net.Server;
   private extRelayServer?: WebSocketServer;
   private idleTimer?: NodeJS.Timeout;
@@ -79,12 +80,28 @@ export class DaemonServer {
       const cdpClients = new Set<import('ws').WebSocket>();
 
       wss.on('connection', (ws, req) => {
+        // Guard against Cross-Site WebSocket Hijacking (CSWSH) from arbitrary web tabs!
+        // Only allow browser extensions (chrome-extension://, moz-extension://) or local non-browser clients (no Origin).
+        const origin = req.headers.origin;
+        if (
+          origin &&
+          !origin.startsWith('chrome-extension://') &&
+          !origin.startsWith('moz-extension://')
+        ) {
+          ws.close(1008, 'Forbidden origin');
+          return;
+        }
+
         const urlPath = req.url ?? '/';
         if (urlPath.startsWith('/extension')) {
           extensionSocket = ws;
           this.hasActiveExtClient = true;
           ws.on('message', (data) => {
             const text = typeof data === 'string' ? data : data.toString('utf8');
+            if (text === '{"type":"bp-ping"}') {
+              if (ws.readyState === ws.OPEN) ws.send('{"type":"bp-pong"}');
+              return;
+            }
             for (const client of cdpClients) {
               if (client.readyState === client.OPEN) client.send(text);
             }
@@ -214,20 +231,65 @@ export class DaemonServer {
     return s;
   }
 
+  private withSessionLock<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.sessionLocks.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    const tracked = next.finally(() => {
+      if (this.sessionLocks.get(sessionId) === tracked) {
+        this.sessionLocks.delete(sessionId);
+      }
+    });
+    this.sessionLocks.set(sessionId, tracked);
+    return next;
+  }
+
+  private registerSession(targetId: string, session: BrowserSession): void {
+    this.sessions.set(targetId, session);
+    // Automatically purge zombie sessions if the browser window is closed manually or crashes
+    session.mux.once('close', () => {
+      if (this.sessions.get(targetId) === session) {
+        this.sessions.delete(targetId);
+      }
+    });
+  }
+
   async dispatch(req: DaemonRequest): Promise<unknown> {
     const sid = req.sessionId ?? 'default';
     const p = (req.params ?? {}) as Record<string, any>;
 
+    // Global lock-free daemon control methods
+    if (req.method === 'ping') {
+      return { pong: true, pid: process.pid, openSessions: Array.from(this.sessions.keys()) };
+    }
+    if (req.method === 'shutdown') {
+      setTimeout(() => {
+        void this.stop().then(() => process.exit(0));
+      }, 30);
+      return { shuttingDown: true };
+    }
+    if (req.method === 'session.list') {
+      return Array.from(this.sessions.values()).map((s) => ({
+        sessionId: s.id,
+        mode: s.mode,
+        role: s.role,
+        tabs: s.listTabs(),
+      }));
+    }
+
+    const effectiveSid =
+      req.method === 'session.open' || req.method === 'session.attach'
+        ? String(p.sessionId ?? sid)
+        : sid;
+
+    return this.withSessionLock(effectiveSid, () => this.dispatchSessionScoped(req, sid, p));
+  }
+
+  private async dispatchSessionScoped(
+    req: DaemonRequest,
+    sid: string,
+    p: Record<string, any>
+  ): Promise<unknown> {
     switch (req.method) {
-      case 'ping':
-        return { pong: true, pid: process.pid, openSessions: Array.from(this.sessions.keys()) };
-
-      case 'shutdown':
-        setTimeout(() => {
-          void this.stop().then(() => process.exit(0));
-        }, 30);
-        return { shuttingDown: true };
-
       case 'session.open': {
         const openParams: SessionOpenParams = { ...p, sessionId: p.sessionId ?? sid };
         const targetId = openParams.sessionId!;
@@ -241,7 +303,7 @@ export class DaemonServer {
           return { sessionId: targetId, reused: true, snapshot: snap };
         }
         const created = await BrowserSession.launch(openParams);
-        this.sessions.set(targetId, created);
+        this.registerSession(targetId, created);
         const snap = await created.observe({ full: true });
         return { sessionId: targetId, reused: false, snapshot: snap };
       }
@@ -265,18 +327,9 @@ export class DaemonServer {
           ? `ws://127.0.0.1:${DEFAULT_EXT_RELAY_PORT}/cdp`
           : undefined;
         const attached = await BrowserSession.attach(attachParams, extRelayUrl);
-        this.sessions.set(targetId, attached);
+        this.registerSession(targetId, attached);
         const snap = await attached.observe({ full: true });
         return { sessionId: targetId, mode: attachParams.mode, snapshot: snap };
-      }
-
-      case 'session.list': {
-        return Array.from(this.sessions.values()).map((s) => ({
-          sessionId: s.id,
-          mode: s.mode,
-          role: s.role,
-          tabs: s.listTabs(),
-        }));
       }
 
       case 'session.close': {
@@ -325,7 +378,11 @@ export class DaemonServer {
         return this.requireSession(sid).saveBaseline(String(p.name ?? 'default'));
 
       case 'visual.diffBaseline':
-        return this.requireSession(sid).diffBaseline(String(p.name ?? 'default'), p.outPath);
+        return this.requireSession(sid).diffBaseline(
+          String(p.name ?? 'default'),
+          p.outPath,
+          Array.isArray(p.maskRefs) ? p.maskRefs.map(String) : undefined
+        );
 
       case 'observe':
         return this.requireSession(sid).observe(p as SnapshotOptions);
@@ -353,6 +410,18 @@ export class DaemonServer {
           last: p.last,
           reqId: p.reqId,
           anomaliesOnly: p.anomaliesOnly,
+        });
+
+      case 'telemetry.console':
+        return this.requireSession(sid).inspectConsole({
+          last: p.last,
+          level: p.level,
+        });
+
+      case 'telemetry.ws':
+        return this.requireSession(sid).inspectWebSockets({
+          last: p.last,
+          urlFilter: p.urlFilter,
         });
 
       case 'telemetry.clear':

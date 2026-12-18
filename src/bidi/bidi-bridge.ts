@@ -85,7 +85,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
     number,
     { resolve: (res: any) => void; reject: (err: Error) => void }
   >();
-  private readonly knownContexts = new Map<string, { url: string; title: string }>();
+  private readonly knownContexts = new Map<string, { url: string; title: string; isChild?: boolean }>();
   private preloadSources: string[] = [];
   private dataCollectorId?: string;
   private activeInterceptId?: string;
@@ -169,6 +169,11 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
       ],
     });
 
+    // Best-effort download event subscription (supported on modern Firefox BiDi v136+)
+    await this.callBiDi('session.subscribe', {
+      events: ['browsingContext.downloadWillBegin', 'browsingContext.downloadEnd'],
+    }).catch(() => {});
+
     // Enable response body collection so HTTP 200 JSON Soft-API Error sniffing works in Firefox too!
     const collector = await this.callBiDi('network.addDataCollector', {
       dataTypes: ['response'],
@@ -232,21 +237,48 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
       switch (msg.method) {
         case 'browsingContext.contextCreated': {
           const ctxId: string = p.context;
-          if (!ctxId || p.parent) break; // Top-level tabs managed here; same-origin iframes scanned via __bp
+          if (!ctxId) break;
+          const isChild = Boolean(p.parent);
           const info = {
             targetId: ctxId,
-            type: 'page',
+            type: isChild ? 'iframe' : 'page',
             title: '',
             url: p.url ?? 'about:blank',
             attached: true,
           };
-          this.knownContexts.set(ctxId, { url: info.url, title: '' });
+          this.knownContexts.set(ctxId, { url: info.url, title: '', isChild });
           this.emitToMux({
             method: 'Target.attachedToTarget',
             params: {
               sessionId: ctxId,
               waitingForDebugger: false,
               targetInfo: info,
+            },
+          });
+          break;
+        }
+
+        case 'browsingContext.downloadWillBegin': {
+          const ctxId: string = p.context;
+          this.emitToMux({
+            sessionId: ctxId,
+            method: 'Page.downloadWillBegin',
+            params: {
+              guid: p.navigation ?? `fx-dl-${Date.now()}`,
+              suggestedFilename: p.suggestedFilename ?? 'download',
+            },
+          });
+          break;
+        }
+
+        case 'browsingContext.downloadEnd': {
+          const ctxId: string = p.context;
+          this.emitToMux({
+            sessionId: ctxId,
+            method: 'Page.downloadProgress',
+            params: {
+              guid: p.navigation ?? '',
+              state: p.status === 'complete' ? 'completed' : 'canceled',
             },
           });
           break;
@@ -478,7 +510,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
                   waitingForDebugger: false,
                   targetInfo: {
                     targetId: cId,
-                    type: 'page',
+                    type: meta.isChild ? 'iframe' : 'page',
                     title: meta.title,
                     url: meta.url,
                     attached: true,
@@ -495,7 +527,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
         const tree = await this.callBiDi('browsingContext.getTree', {});
         const targetInfos = (tree?.contexts ?? []).map((c: any) => ({
           targetId: c.context,
-          type: 'page',
+          type: c.parent ? 'iframe' : 'page',
           title: this.knownContexts.get(c.context)?.title ?? '',
           url: c.url ?? 'about:blank',
           attached: true,
@@ -610,12 +642,39 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
       }
 
       case 'Fetch.enable': {
-        if (!this.activeInterceptId) {
-          const res = await this.callBiDi('network.addIntercept', {
-            phases: ['beforeRequestSent'],
-          });
-          this.activeInterceptId = res?.intercept;
+        // Re-sync intercept whenever pattern set updates so unrelated static assets stay fast!
+        if (this.activeInterceptId) {
+          const oldId = this.activeInterceptId;
+          this.activeInterceptId = undefined;
+          await this.callBiDi('network.removeIntercept', { intercept: oldId }).catch(() => {});
         }
+        const rawPatterns: Array<{ urlPattern?: string }> = Array.isArray(p.patterns) ? p.patterns : [];
+        const bidiUrlPatterns: Array<Record<string, string>> = [];
+        let canScope = rawPatterns.length > 0;
+        for (const item of rawPatterns) {
+          const pat = String(item.urlPattern ?? '*').trim();
+          if (!pat || pat === '*' || pat === '**') {
+            canScope = false;
+            break;
+          }
+          // Convert simple path-suffix globs like "*/api/healthy" -> { type: "pattern", pathname: "/api/healthy" }
+          const pathOnly = /^\*\/([^?*]+)$/.exec(pat);
+          if (pathOnly) {
+            bidiUrlPatterns.push({ type: 'pattern', pathname: `/${pathOnly[1]}` });
+          } else if (/^https?:\/\/[^*]+$/i.test(pat)) {
+            bidiUrlPatterns.push({ type: 'string', pattern: pat });
+          } else {
+            canScope = false;
+            break;
+          }
+        }
+        const res = await this.callBiDi('network.addIntercept', {
+          phases: ['beforeRequestSent'],
+          ...(canScope && bidiUrlPatterns.length > 0 ? { urlPatterns: bidiUrlPatterns } : {}),
+        }).catch(() =>
+          this.callBiDi('network.addIntercept', { phases: ['beforeRequestSent'] })
+        );
+        this.activeInterceptId = res?.intercept;
         return {};
       }
 
@@ -888,11 +947,16 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
         if (!bidiKey) return {};
 
         const modifiers = Number(p.modifiers ?? 0);
-        const modKey = modifiers === 4 ? BIDI_SPECIAL_KEYS.Meta : modifiers === 2 ? BIDI_SPECIAL_KEYS.Control : '';
+        // Decode full CDP modifier bitmask: Alt=1, Control=2, Meta=4, Shift=8
+        const modKeys: string[] = [];
+        if ((modifiers & 1) !== 0) modKeys.push(BIDI_SPECIAL_KEYS.Alt);
+        if ((modifiers & 2) !== 0) modKeys.push(BIDI_SPECIAL_KEYS.Control);
+        if ((modifiers & 4) !== 0) modKeys.push(BIDI_SPECIAL_KEYS.Meta);
+        if ((modifiers & 8) !== 0) modKeys.push(BIDI_SPECIAL_KEYS.Shift);
 
         if (p.type === 'keyDown' || p.type === 'rawKeyDown') {
           const actions: any[] = [];
-          if (modKey) actions.push({ type: 'keyDown', value: modKey });
+          for (const mk of modKeys) actions.push({ type: 'keyDown', value: mk });
           actions.push({ type: 'keyDown', value: bidiKey });
           await this.callBiDi('input.performActions', {
             context: ctx,
@@ -900,7 +964,9 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
           });
         } else if (p.type === 'keyUp') {
           const actions: any[] = [{ type: 'keyUp', value: bidiKey }];
-          if (modKey) actions.push({ type: 'keyUp', value: modKey });
+          for (let i = modKeys.length - 1; i >= 0; i--) {
+            actions.push({ type: 'keyUp', value: modKeys[i] });
+          }
           await this.callBiDi('input.performActions', {
             context: ctx,
             actions: [{ type: 'key', id: 'bp-kbd', actions }],

@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  build-and-unit-test:
+  build-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,3 +19,4 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
       - run: npx vitest run tests/unit/core.test.ts
+      - run: npx vitest run tests/arena/benchmark.test.ts

@@ -37,35 +37,39 @@ ${cliCommand} attach --ext
 # Incremental or full semantic snapshot (occluded background elements are automatically filtered)
 ${cliCommand} obs --full
 ${cliCommand} obs --find "Submit"
+${cliCommand} obs --scroll-find "Row #999"
 ${cliCommand} obs --som ./artifacts/som-view.webp
 \`\`\`
 
-### 3. Single Action & Guarded Micro-Batch
+### 3. Single Action, Combo Keys, Conditional Wait & Guarded Micro-Batch
 \`\`\`bash
 ${cliCommand} act click e12
+${cliCommand} act click --x 320 --y 180
+${cliCommand} act press "Control+K"
 ${cliCommand} act fill e5 "ORD-2026-0042" --submit
 ${cliCommand} act select e8 "Approve"
 ${cliCommand} act upload e42 ./sample.pdf
+${cliCommand} act wait --wait-text "Report Ready" --timeout 15000
 
 # Fast multi-step form execution with automatic circuit-breaker safety:
 ${cliCommand} batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
 \`\`\`
 
-### 4. Assert, Fault Chaos Mocking, Emulation & Export Report
+### 4. Assert, Fault Chaos Mocking, Emulation, Console/WS Inspection & Export Report
 \`\`\`bash
 # Assert UI state + zero API/Console errors + clean UI + downloaded file + perf budget
 ${cliCommand} assert --visible "Saved Successfully" --no-errors --clean-ui --max-api-ms 1500 --max-cls 0.1
 ${cliCommand} assert --downloaded "*.csv"
 
-# Pixel-level visual baseline regression diff (zero external deps!)
+# CSP-immune pixel-level visual baseline regression diff (with dynamic region masking!)
 ${cliCommand} baseline save checkout-ui
-${cliCommand} assert --visual-match checkout-ui --max-diff 0.5
+${cliCommand} assert --visual-match checkout-ui --mask e14,e18 --max-diff 0.5
 
 # Pre-arm confirm/prompt dialog policy (e.g. test Cancel or custom prompt input)
 ${cliCommand} dialog --dismiss
 ${cliCommand} dialog --accept --prompt "Duplicate order"
 
-# Live network fault chaos & retry testing (--once auto-expires after 1 hit!)
+# Scoped live network fault chaos & retry testing (--once auto-expires after 1 hit!)
 ${cliCommand} mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once
 ${cliCommand} unmock all
 
@@ -74,6 +78,8 @@ ${cliCommand} emulate --device mobile --color dark --timezone Asia/Tokyo
 
 ${cliCommand} net --anomalies
 ${cliCommand} net --req <reqId>
+${cliCommand} console --level warn
+${cliCommand} ws --last 20
 ${cliCommand} report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
 ${cliCommand} close
 \`\`\`
@@ -138,7 +144,7 @@ function getCopilotDirs(): {
   };
 }
 
-export type AgentTarget = 'copilot' | 'claude' | 'codex' | 'opencode' | 'antigravity' | 'all';
+export type AgentTarget = 'copilot' | 'claude' | 'cursor' | 'codex' | 'opencode' | 'antigravity' | 'all';
 
 export function installAgentSkills(options: {
   global?: boolean;
@@ -173,6 +179,9 @@ export function installAgentSkills(options: {
     }
     if (matchAgent('claude')) {
       globalTargets.push(path.join(home, '.claude', 'skills', 'browser-pilot', 'SKILL.md'));
+    }
+    if (matchAgent('cursor')) {
+      globalTargets.push(path.join(home, '.cursor', 'skills', 'browser-pilot', 'SKILL.md'));
     }
     if (matchAgent('codex')) {
       globalTargets.push(path.join(home, '.codex', 'skills', 'browser-pilot', 'SKILL.md'));
@@ -219,6 +228,38 @@ export function installAgentSkills(options: {
           updatedMcpFiles
         );
       }
+      if (matchAgent('claude')) {
+        upsertJsonMcpConfig(
+          path.join(home, '.claude.json'),
+          'mcpServers',
+          { type: 'stdio', command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+      }
+      if (matchAgent('cursor')) {
+        upsertJsonMcpConfig(
+          path.join(home, '.cursor', 'mcp.json'),
+          'mcpServers',
+          { command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+      }
+      if (matchAgent('opencode')) {
+        upsertJsonMcpConfig(
+          path.join(home, '.config', 'opencode', 'opencode.json'),
+          'mcp',
+          { type: 'local', command: [nodeCommand, mcpScriptPath], enabled: true },
+          updatedMcpFiles
+        );
+      }
+      if (matchAgent('codex')) {
+        upsertCodexTomlMcpConfig(
+          path.join(home, '.codex', 'config.toml'),
+          nodeCommand,
+          mcpScriptPath,
+          updatedMcpFiles
+        );
+      }
     }
   }
 
@@ -228,7 +269,7 @@ export function installAgentSkills(options: {
     if (matchAgent('copilot')) {
       projSkillTargets.push(path.join(projRoot, '.github', 'skills', 'browser-pilot', 'SKILL.md'));
     }
-    if (matchAgent('antigravity') || matchAgent('codex') || matchAgent('opencode')) {
+    if (matchAgent('antigravity') || matchAgent('codex') || matchAgent('opencode') || matchAgent('cursor')) {
       projSkillTargets.push(path.join(projRoot, '.agents', 'skills', 'browser-pilot', 'SKILL.md'));
     }
     if (matchAgent('claude')) {
@@ -245,7 +286,7 @@ export function installAgentSkills(options: {
       if (matchAgent('copilot')) {
         upsertRuleBlock(path.join(projRoot, '.github', 'copilot-instructions.md'), updatedRuleFiles);
       }
-      if (matchAgent('codex') || matchAgent('opencode') || targetAgent === 'all') {
+      if (matchAgent('codex') || matchAgent('opencode') || matchAgent('cursor') || targetAgent === 'all') {
         upsertRuleBlock(path.join(projRoot, 'AGENTS.md'), updatedRuleFiles);
       }
       if (matchAgent('antigravity')) {
@@ -253,13 +294,31 @@ export function installAgentSkills(options: {
       }
     }
 
-    if (options.withMcp && matchAgent('copilot')) {
-      upsertJsonMcpConfig(
-        path.join(projRoot, '.vscode', 'mcp.json'),
-        'servers',
-        { type: 'stdio', command: nodeCommand, args: [mcpScriptPath] },
-        updatedMcpFiles
-      );
+    if (options.withMcp) {
+      if (matchAgent('copilot')) {
+        upsertJsonMcpConfig(
+          path.join(projRoot, '.vscode', 'mcp.json'),
+          'servers',
+          { type: 'stdio', command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+      }
+      if (matchAgent('claude')) {
+        upsertJsonMcpConfig(
+          path.join(projRoot, '.mcp.json'),
+          'mcpServers',
+          { type: 'stdio', command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+      }
+      if (matchAgent('cursor')) {
+        upsertJsonMcpConfig(
+          path.join(projRoot, '.cursor', 'mcp.json'),
+          'mcpServers',
+          { command: nodeCommand, args: [mcpScriptPath] },
+          updatedMcpFiles
+        );
+      }
     }
   }
 
@@ -268,7 +327,7 @@ export function installAgentSkills(options: {
 
 function upsertJsonMcpConfig(
   filePath: string,
-  rootKey: 'servers' | 'mcpServers',
+  rootKey: 'servers' | 'mcpServers' | 'mcp',
   serverDef: Record<string, unknown>,
   recordList: string[]
 ): void {
@@ -286,13 +345,15 @@ function upsertJsonMcpConfig(
     }
   }
 
-  // Respect existing root key if file already uses "servers" vs "mcpServers"
+  // Respect existing root key if file already uses "servers" vs "mcpServers" vs "mcp"
   const effectiveKey =
-    doc.servers && typeof doc.servers === 'object'
-      ? 'servers'
-      : doc.mcpServers && typeof doc.mcpServers === 'object'
-        ? 'mcpServers'
-        : rootKey;
+    rootKey === 'mcp'
+      ? 'mcp'
+      : doc.servers && typeof doc.servers === 'object'
+        ? 'servers'
+        : doc.mcpServers && typeof doc.mcpServers === 'object'
+          ? 'mcpServers'
+          : rootKey;
 
   if (!doc[effectiveKey] || typeof doc[effectiveKey] !== 'object') {
     doc[effectiveKey] = {};
@@ -301,6 +362,41 @@ function upsertJsonMcpConfig(
   doc[effectiveKey]['browser-pilot'] = serverDef;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+  recordList.push(filePath);
+}
+
+function upsertCodexTomlMcpConfig(
+  filePath: string,
+  nodeCommand: string,
+  mcpScriptPath: string,
+  recordList: string[]
+): void {
+  const startMarker = '# browser-pilot-mcp:start';
+  const endMarker = '# browser-pilot-mcp:end';
+  const block = [
+    startMarker,
+    '[mcp_servers.browser-pilot]',
+    `command = ${JSON.stringify(nodeCommand)}`,
+    `args = [${JSON.stringify(mcpScriptPath)}]`,
+    endMarker,
+  ].join('\n');
+
+  let existing = '';
+  if (fs.existsSync(filePath)) {
+    existing = fs.readFileSync(filePath, 'utf8');
+  }
+
+  let updated: string;
+  if (existing.includes(startMarker) && existing.includes(endMarker)) {
+    const s = existing.indexOf(startMarker);
+    const e = existing.indexOf(endMarker) + endMarker.length;
+    updated = existing.slice(0, s) + block + existing.slice(e);
+  } else {
+    updated = existing.trim() ? `${existing.trim()}\n\n${block}\n` : `${block}\n`;
+  }
+
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, updated, 'utf8');
   recordList.push(filePath);
 }
 

@@ -4,17 +4,21 @@ import type {
   ActionReceipt,
   AssertOptions,
   AssertResult,
+  DialogPolicy,
+  MockRuleInput,
   ResolvedTargetMeta,
 } from '../protocol/ipc.js';
 
 export interface TrajectoryEntry {
   stepNumber: number;
   timestamp: number;
-  kind: 'action' | 'assert';
+  kind: 'action' | 'assert' | 'dialog' | 'mock';
   receipt?: ActionReceipt;
   assertion?: AssertResult;
   assertOptions?: AssertOptions;
   assertTarget?: ResolvedTargetMeta;
+  dialogPolicy?: DialogPolicy;
+  mockRule?: MockRuleInput;
   screenshotBase64?: string;
 }
 
@@ -85,6 +89,24 @@ export class TrajectoryReporter {
     });
   }
 
+  recordDialogPolicy(policy: DialogPolicy): void {
+    this.entries.push({
+      stepNumber: this.entries.length + 1,
+      timestamp: Date.now(),
+      kind: 'dialog',
+      dialogPolicy: policy,
+    });
+  }
+
+  recordMockRule(rule: MockRuleInput): void {
+    this.entries.push({
+      stepNumber: this.entries.length + 1,
+      timestamp: Date.now(),
+      kind: 'mock',
+      mockRule: rule,
+    });
+  }
+
   getEntries(): TrajectoryEntry[] {
     return this.entries;
   }
@@ -110,10 +132,32 @@ export class TrajectoryReporter {
           </div>`;
         }
 
+        if (entry.kind === 'dialog' && entry.dialogPolicy) {
+          return `<div class="card">
+            <div class="card-header">#${entry.stepNumber} <span class="badge pass">DIALOG POLICY</span></div>
+            <div class="meta">Action: <code>${escapeHtml(entry.dialogPolicy.action)}</code>${
+              entry.dialogPolicy.promptText ? ` | Prompt: <code>${escapeHtml(entry.dialogPolicy.promptText)}</code>` : ''
+            }</div>
+          </div>`;
+        }
+
+        if (entry.kind === 'mock' && entry.mockRule) {
+          return `<div class="card">
+            <div class="card-header">#${entry.stepNumber} <span class="badge warn">NETWORK MOCK</span></div>
+            <div class="meta"><code>${escapeHtml(entry.mockRule.method ?? 'ANY')} ${escapeHtml(entry.mockRule.urlPattern)}</code> -> ${
+              entry.mockRule.abortError ? 'ABORT' : `HTTP ${entry.mockRule.status ?? 200}`
+            }</div>
+          </div>`;
+        }
+
         const r = entry.receipt!;
         const statusClass = r.status === 'OK' ? 'pass' : r.status === 'NO_EFFECT' ? 'warn' : 'fail';
+        const isPasswordInput =
+          r.resolvedTarget?.inputType === 'password' &&
+          (r.action.op === 'fill' || r.action.op === 'type');
+        const displayVal = isPasswordInput ? '********' : r.action.value;
         const cmdDesc = `${r.action.op}${r.action.ref ? ` ${r.action.ref}` : ''}${
-          r.action.value !== undefined ? ` "${r.action.value}"` : ''
+          displayVal !== undefined ? ` "${displayVal}"` : ''
         }`;
 
         const anomaliesHtml = [
@@ -216,30 +260,53 @@ export class TrajectoryReporter {
             lines.push(`  await page.goForward();`);
             break;
           case 'wait':
-            lines.push(`  await page.waitForTimeout(${Math.max(10, Number(a.value ?? 200))});`);
+            if (a.waitForText) {
+              lines.push(`  await expect(page.getByText(${JSON.stringify(a.waitForText)}).first()).toBeVisible();`);
+            } else if (a.waitForHidden) {
+              lines.push(`  await expect(page.getByText(${JSON.stringify(a.waitForHidden)})).toBeHidden();`);
+            } else if (a.waitForUrl) {
+              lines.push(`  await expect(page).toHaveURL(new RegExp(${JSON.stringify(escapeRegex(a.waitForUrl))}));`);
+            } else {
+              lines.push(`  await page.waitForTimeout(${Math.max(10, Number(a.value ?? 200))});`);
+            }
             break;
           case 'click':
             if (loc) lines.push(`  await ${loc}.click();`);
+            else if (typeof a.x === 'number' && typeof a.y === 'number') {
+              lines.push(`  await page.mouse.click(${Math.round(a.x)}, ${Math.round(a.y)});`);
+            }
             break;
           case 'dblclick':
             if (loc) lines.push(`  await ${loc}.dblclick();`);
+            else if (typeof a.x === 'number' && typeof a.y === 'number') {
+              lines.push(`  await page.mouse.dblclick(${Math.round(a.x)}, ${Math.round(a.y)});`);
+            }
             break;
           case 'rightclick':
             if (loc) lines.push(`  await ${loc}.click({ button: 'right' });`);
+            else if (typeof a.x === 'number' && typeof a.y === 'number') {
+              lines.push(`  await page.mouse.click(${Math.round(a.x)}, ${Math.round(a.y)}, { button: 'right' });`);
+            }
             break;
           case 'hover':
             if (loc) lines.push(`  await ${loc}.hover();`);
             break;
           case 'fill':
-          case 'type':
+          case 'type': {
+            const isSecret = target?.inputType === 'password';
+            const valueExpr = isSecret
+              ? `process.env.BP_TEST_PASSWORD ?? ''`
+              : JSON.stringify(a.value);
+            const secretComment = isSecret ? ' // redacted password secret' : '';
             if (loc && a.value !== undefined) {
-              lines.push(`  await ${loc}.fill(${JSON.stringify(a.value)});`);
+              lines.push(`  await ${loc}.fill(${valueExpr});${secretComment}`);
               if (a.submit) lines.push(`  await ${loc}.press('Enter');`);
             } else if (!loc && a.value !== undefined) {
-              lines.push(`  await page.keyboard.type(${JSON.stringify(a.value)});`);
+              lines.push(`  await page.keyboard.type(${valueExpr});${secretComment}`);
               if (a.submit) lines.push(`  await page.keyboard.press('Enter');`);
             }
             break;
+          }
           case 'select':
             if (loc && a.value !== undefined) {
               if (target?.tag === 'select') {
@@ -285,6 +352,28 @@ export class TrajectoryReporter {
               lines.push(`  await ${loc}.dragTo(${dstLoc});`);
             }
             break;
+        }
+      } else if (entry.kind === 'dialog' && entry.dialogPolicy) {
+        const dp = entry.dialogPolicy;
+        if (dp.action === 'dismiss') {
+          lines.push(`  page.once('dialog', (d) => d.dismiss());`);
+        } else if (dp.promptText !== undefined) {
+          lines.push(`  page.once('dialog', (d) => d.accept(${JSON.stringify(dp.promptText)}));`);
+        } else {
+          lines.push(`  page.once('dialog', (d) => d.accept());`);
+        }
+      } else if (entry.kind === 'mock' && entry.mockRule) {
+        const mr = entry.mockRule;
+        const routePattern = JSON.stringify(mr.urlPattern.includes('*') ? mr.urlPattern : `**/*${mr.urlPattern}*`);
+        const timesOpt = mr.times ? `, { times: ${mr.times} }` : '';
+        if (mr.abortError) {
+          lines.push(`  await page.route(${routePattern}, (route) => route.abort()${timesOpt});`);
+        } else {
+          lines.push(
+            `  await page.route(${routePattern}, (route) => route.fulfill({ status: ${mr.status ?? 200}, contentType: ${JSON.stringify(
+              mr.contentType ?? 'application/json'
+            )}, body: ${JSON.stringify(mr.body ?? '')} })${timesOpt});`
+          );
         }
       } else if (entry.kind === 'assert' && entry.assertion?.passed && entry.assertOptions) {
         const opts = entry.assertOptions;

@@ -6,11 +6,13 @@ import type {
   ActionCommand,
   ActionOp,
   AssertOptions,
+  ConsoleLogEntry,
   EmulationOptions,
   MockRuleInfo,
   MockRuleInput,
   NetworkRecord,
   VisualDiffResult,
+  WebSocketFrameEntry,
 } from '../protocol/ipc.js';
 import { installAgentSkills } from './skill-installer.js';
 
@@ -27,6 +29,8 @@ const BOOLEAN_FLAGS = new Set([
   'submit',
   'shot',
   'no-verify',
+  'no-retry',
+  'strict-https',
   'no-errors',
   'no-net-errors',
   'no-console-errors',
@@ -113,24 +117,26 @@ function printHelp(): void {
   console.log(`Browser-Pilot (bp) — Dual-Engine (CDP + Firefox BiDi) Interactive Browser QA Engine
 
 Usage:
-  bp open [url] [-s <session>] [--role <name>] [--headless] [--pace human|fast|slow] [--channel chrome|msedge|chromium|firefox]
+  bp open [url] [-s <session>] [--role <name>] [--headless] [--strict-https] [--pace human|fast|slow] [--channel chrome|msedge|chromium|firefox]
   bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--pace human|fast|slow] [--filter <urlSubstr>] [-s <session>]
   bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>] [--pace human|fast|slow]
   bp dialog [--accept | --dismiss] [--prompt <text>] [--once] [--clear] [-s <session>]
-  bp baseline <save|diff> <name> [--out <diff.png>] [-s <session>]
-  bp obs [--full] [--no-fold] [--scope <ref>] [--find <text>] [--som <file.webp>] [-s <session>]
-  bp act <op> [ref] [value] [--submit] [--shot] [--note <stepDesc>] [-s <session>]
+  bp baseline <save|diff> <name> [--mask <e1,e2>] [--out <diff.png>] [-s <session>]
+  bp obs [--full] [--no-fold] [--scope <ref>] [--find <text>] [--scroll-find <text>] [--som <file.webp>] [-s <session>]
+  bp act <op> [ref] [value] [--x <n> --y <n>] [--scroll-find <text>] [--wait-text <t>] [--wait-hidden <t>] [--wait-url <u>] [--wait-response <p>] [--timeout <ms>] [--no-retry] [--submit] [--shot] [--note <stepDesc>] [-s <session>]
   bp batch '<jsonStepsArray>' | --file <steps.json> [-s <session>]
-  bp assert [--visible <t>] [--hidden <t>] [--ref <eN>] [--val <v>] [--state <st>] [--downloaded <pat>] [--visual-match <name>] [--max-diff <pct>] [--max-api-ms <ms>] [--max-cls <n>] [--no-errors] [--clean-ui]
+  bp assert [--visible <t>] [--hidden <t>] [--ref <eN>] [--val <v>] [--state <st>] [--downloaded <pat>] [--visual-match <name>] [--mask <e1,e2>] [--max-diff <pct>] [--max-api-ms <ms>] [--max-cls <n>] [--no-errors] [--clean-ui]
   bp mock <urlPattern> [--method <M>] [--status <code|503>] [--body <str>] [--delay <ms>] [--abort] [--once | --times <N>]
   bp unmock [idOrPatternOrAll] | bp mocks [-s <session>]
   bp net [--last <N>] [--req <reqId>] [--anomalies] [--clear] [-s <session>]
+  bp console [--last <N>] [--level log|info|warn|error|debug|uncaught|dialog] [-s <session>]
+  bp ws [--last <N>] [--filter <urlSubstr>] [-s <session>]
   bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
   bp state-save [file.json] | bp state-load <file.json> [-s <session>]
   bp handoff [--message <prompt>]
   bp report [--out <report.html>] [--export-spec <flow.spec.ts>] [-s <session>]
   bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
-  bp install-skills [--global] [--project <dir>] [--agent copilot|claude|codex|opencode|antigravity|all] [--with-rules] [--with-mcp]
+  bp install-skills [--global] [--project <dir>] [--agent copilot|claude|cursor|codex|opencode|antigravity|all] [--with-rules] [--with-mcp]
 
 Global Options:
   -s, --session <id>   Target browser session name (default: "default")
@@ -144,11 +150,29 @@ function buildActionFromCli(pos: string[], flags: ParsedArgs['flags']): ActionCo
     throw new BpError('INVALID_PARAMS', 'Missing action op (e.g. click, fill, select, press, upload, goto)');
   }
 
+  const numFlag = (...keys: string[]): number | undefined => {
+    const raw = strFlag(flags, ...keys);
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
   const base: Partial<ActionCommand> = {
     op,
+    x: numFlag('x'),
+    y: numFlag('y'),
+    targetX: numFlag('target-x'),
+    targetY: numFlag('target-y'),
+    scrollToFind: strFlag(flags, 'scroll-find'),
+    waitForText: strFlag(flags, 'wait-text'),
+    waitForHidden: strFlag(flags, 'wait-hidden'),
+    waitForUrl: strFlag(flags, 'wait-url'),
+    waitForResponse: strFlag(flags, 'wait-response'),
+    timeoutMs: numFlag('timeout'),
     submit: boolFlag(flags, 'submit'),
     stepNote: strFlag(flags, 'note'),
     expectEffect: flags['no-verify'] ? false : undefined,
+    noRetry: boolFlag(flags, 'no-retry') ? true : undefined,
   };
 
   if (op === 'goto' || op === 'eval' || op === 'wait') {
@@ -281,6 +305,7 @@ async function main(): Promise<void> {
           url,
           role: strFlag(flags, 'role'),
           headless: boolFlag(flags, 'headless'),
+          ignoreHTTPSErrors: boolFlag(flags, 'strict-https') ? false : true,
           pace: strFlag(flags, 'pace') as any,
           browserChannel: strFlag(flags, 'channel') as any,
         },
@@ -323,6 +348,7 @@ async function main(): Promise<void> {
           noFold: boolFlag(flags, 'no-fold'),
           scopeRef: strFlag(flags, 'scope'),
           find: strFlag(flags, 'find'),
+          scrollToFind: strFlag(flags, 'scroll-find'),
           somPath: strFlag(flags, 'som'),
         },
         sessionId
@@ -372,6 +398,9 @@ async function main(): Promise<void> {
         noUiAnomalies: boolFlag(flags, 'clean-ui', 'no-ui-anomalies'),
         downloadedFile: strFlag(flags, 'downloaded'),
         visualBaseline: strFlag(flags, 'visual-match', 'baseline'),
+        maskRefs: strFlag(flags, 'mask')
+          ? strFlag(flags, 'mask')!.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined,
         maxDiffPercent: strFlag(flags, 'max-diff') ? Number(strFlag(flags, 'max-diff')) : undefined,
         diffOutPath: strFlag(flags, 'diff-out'),
         maxApiLatencyMs: strFlag(flags, 'max-api-ms') ? Number(strFlag(flags, 'max-api-ms')) : undefined,
@@ -409,9 +438,11 @@ async function main(): Promise<void> {
         );
         output(res, `[Baseline Saved] "${res.name}" -> ${res.filePath}`);
       } else if (sub === 'diff') {
+        const maskRaw = strFlag(flags, 'mask');
+        const maskRefs = maskRaw ? maskRaw.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
         const res = await client.call<VisualDiffResult>(
           'visual.diffBaseline',
-          { name, outPath: strFlag(flags, 'out') },
+          { name, outPath: strFlag(flags, 'out'), maskRefs },
           sessionId
         );
         output(
@@ -522,6 +553,50 @@ async function main(): Promise<void> {
         }
         console.log(lines.join('\n'));
       }
+      break;
+    }
+
+    case 'console': {
+      const logs = await client.call<ConsoleLogEntry[]>(
+        'telemetry.console',
+        {
+          last: strFlag(flags, 'last') ? Number(strFlag(flags, 'last')) : 50,
+          level: strFlag(flags, 'level'),
+        },
+        sessionId
+      );
+      output(
+        logs,
+        logs.length === 0
+          ? '[Console] No captured console messages.'
+          : [
+              `[Console] ${logs.length} log(s):`,
+              ...logs.map(
+                (l) => `  [${l.level.toUpperCase()}] ${l.text}${l.url ? ` (${l.url}${l.lineNumber ? `:${l.lineNumber}` : ''})` : ''}`
+              ),
+            ].join('\n')
+      );
+      break;
+    }
+
+    case 'ws': {
+      const frames = await client.call<WebSocketFrameEntry[]>(
+        'telemetry.ws',
+        {
+          last: strFlag(flags, 'last') ? Number(strFlag(flags, 'last')) : 50,
+          urlFilter: strFlag(flags, 'filter'),
+        },
+        sessionId
+      );
+      output(
+        frames,
+        frames.length === 0
+          ? '[WebSocket] No captured frames.'
+          : [
+              `[WebSocket] ${frames.length} frame(s):`,
+              ...frames.map((f) => `  [${f.direction === 'sent' ? '->' : '<-'}] ${f.url} ${f.payloadPreview}`),
+            ].join('\n')
+      );
       break;
     }
 

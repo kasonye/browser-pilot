@@ -24,18 +24,30 @@ export class DaemonClient {
     sessionId = 'default',
     timeoutMs = 45_000
   ): Promise<T> {
-    await this.ensureDaemonRunning();
-
     const id = `r_${process.pid}_${this.reqCounter++}`;
     const payload: DaemonRequest = { id, method, sessionId, params };
 
+    // Fast path: connect directly without a separate pre-flight probe socket (saves 1 socket handshake per RPC!)
+    try {
+      return await this.sendOverSocket<T>(payload, timeoutMs);
+    } catch (err: any) {
+      const code = err?.code;
+      if (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EPIPE') {
+        await this.ensureDaemonRunning();
+        return this.sendOverSocket<T>(payload, timeoutMs);
+      }
+      throw err;
+    }
+  }
+
+  private sendOverSocket<T>(payload: DaemonRequest, timeoutMs: number): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const socket = net.connect(this.endpoint);
       socket.setEncoding('utf8');
 
       const timer = setTimeout(() => {
         socket.destroy();
-        reject(new BpError('CDP_TIMEOUT', `Daemon IPC call "${method}" timed out after ${timeoutMs}ms`));
+        reject(new BpError('CDP_TIMEOUT', `Daemon IPC call "${payload.method}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
       let buf = '';

@@ -567,4 +567,79 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     expect(r2.ok).toBe(true);
     expect((await session.assert({ visibleText: 'ENTERED_DETAIL:DOC-1002' })).passed).toBe(true);
   });
+
+  it('Scenario 21 (v0.7): Open Shadow DOM click, Cross-Realm Iframe <input> fill, Combo Keys (Control+K), Canvas Coords, Conditional Wait & Masked Visual Diff', async () => {
+    const snap = await session.observe({ full: true });
+
+    // 1. Open Shadow DOM button must NOT be misclassified as occluded!
+    const shadowBtn = snap.nodes.find((n) => n.name === 'Shadow Approve')!;
+    expect(shadowBtn).toBeDefined();
+    expect(shadowBtn.occluded).toBe(false);
+    const shadowRes = await session.act({ op: 'click', ref: shadowBtn.ref });
+    expect(shadowRes.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'SHADOW_CLICKED_OK' })).passed).toBe(true);
+
+    // 2. Combo keyboard shortcut (Control+K) while focus is in main document
+    const comboRes = await session.act({ op: 'press', value: 'Control+K' });
+    expect(comboRes.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'SHORTCUT_CTRL_K_OK' })).passed).toBe(true);
+
+    // 3. Cross-realm native <input> inside same-origin <iframe> fills cleanly!
+    const iframeInput = snap.nodes.find((n) => n.name === 'Iframe Native Field')!;
+    expect(iframeInput).toBeDefined();
+    const iframeFill = await session.act({ op: 'fill', ref: iframeInput.ref, value: 'CROSS_REALM_OK' });
+    expect(iframeFill.ok).toBe(true);
+    expect((await session.assert({ ref: iframeInput.ref, expectedValue: 'CROSS_REALM_OK' })).passed).toBe(true);
+
+    // 4. Coordinate-based click fallback on <canvas>
+    const canvasRectRes = await session.act({
+      op: 'eval',
+      value: `(() => {
+        const c = document.getElementById('hit-canvas');
+        c.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const r = c.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`,
+    });
+    const pt = canvasRectRes.evalResult as { x: number; y: number };
+    const canvasClick = await session.act({ op: 'click', x: pt.x, y: pt.y });
+    expect(canvasClick.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'CANVAS_CLICKED:' })).passed).toBe(true);
+
+    // 5. Conditional wait (waitForText) + Console warn log inspection
+    const jobBtn = snap.nodes.find((n) => n.name === 'Trigger Delayed Job')!;
+    await session.act({ op: 'click', ref: jobBtn.ref });
+    const waitRes = await session.act({ op: 'wait', waitForText: 'DELAYED_JOB_FINISHED', timeoutMs: 4000 });
+    expect(waitRes.ok).toBe(true);
+    const warns = session.inspectConsole({ level: 'warn' });
+    expect(warns.some((w) => w.text.includes('DELAYED_JOB_WARN'))).toBe(true);
+
+    // 6. CSP-immune Pure Node PNG Visual Diff with maskRefs ignoring changing Dynamic Clock!
+    const snapBeforeMask = await session.observe({ full: true });
+    const tickClockBtn = snapBeforeMask.nodes.find((n) => n.name === 'Tick Dynamic Clock')!;
+    const clockNode = snapBeforeMask.nodes.find((n) => n.domId === 'dynamic-clock-box')!;
+    expect(tickClockBtn).toBeDefined();
+    expect(clockNode).toBeDefined();
+
+    await session.act({ op: 'hover', ref: tickClockBtn.ref, expectEffect: false });
+    const maskBase = `arena-mask-${Date.now()}`;
+    await session.saveBaseline(maskBase);
+
+    await session.act({ op: 'click', ref: tickClockBtn.ref });
+    // Refresh node boxes after click
+    const afterTickSnap = await session.observe({ full: true });
+    const updatedClockNode = afterTickSnap.nodes.find((n) => n.domId === 'dynamic-clock-box')!;
+    expect(updatedClockNode).toBeDefined();
+
+    // Without mask -> detects diff; WITH maskRefs -> 0% diff!
+    const unmasked = await session.diffBaseline(maskBase);
+    expect(unmasked.diffPixels).toBeGreaterThan(50);
+
+    const maskedAssert = await session.assert({
+      visualBaseline: maskBase,
+      maskRefs: [updatedClockNode.ref],
+      maxDiffPercent: 0.05,
+    });
+    expect(maskedAssert.passed).toBe(true);
+  }, 15_000);
 });

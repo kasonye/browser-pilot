@@ -140,6 +140,18 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
     '--safebrowsing-disable-download-protection',
   ];
 
+  if (options.ignoreHTTPSErrors !== false) {
+    args.push('--ignore-certificate-errors');
+  }
+
+  // Support Docker / root Linux CI environments cleanly without crashing Chromium sandbox
+  if (
+    process.platform === 'linux' &&
+    (process.env.CI === 'true' || (typeof process.getuid === 'function' && process.getuid() === 0))
+  ) {
+    args.push('--no-sandbox', '--disable-dev-shm-usage');
+  }
+
   if (options.headless) {
     args.push('--headless=new', '--hide-scrollbars', `--window-size=${width},${height}`);
   } else if (options.viewport) {

@@ -8,10 +8,27 @@ declare const chrome: any;
 
 const RELAY_URL = 'ws://127.0.0.1:19222/extension';
 const VIRTUAL_SESSION_ID = 'bp-ext-tab-session';
+const KEEPALIVE_ALARM = 'bp-ext-keepalive';
 
 let ws: WebSocket | null = null;
 let bridgedTabId: number | null = null;
 let bridgedTabInfo: { title: string; url: string } = { title: '', url: '' };
+
+function startKeepalive(): void {
+  try {
+    chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.35 });
+  } catch {
+    // ignore if alarms unavailable
+  }
+}
+
+function stopKeepalive(): void {
+  try {
+    chrome.alarms?.clear?.(KEEPALIVE_ALARM);
+  } catch {
+    // ignore
+  }
+}
 
 async function attachAndBridgeTab(tab: any): Promise<void> {
   if (!tab?.id) return;
@@ -30,9 +47,13 @@ async function attachAndBridgeTab(tab: any): Promise<void> {
   chrome.action.setBadgeBackgroundColor({ tabId: bridgedTabId, color: '#059669' });
 
   ws = new WebSocket(RELAY_URL);
+  ws.onopen = () => {
+    startKeepalive();
+  };
   ws.onmessage = async (event) => {
     try {
       const msg = JSON.parse(String(event.data));
+      if (msg?.type === 'bp-pong') return;
       await handleIncomingCdpCommand(msg);
     } catch {
       // ignore malformed
@@ -44,6 +65,7 @@ async function attachAndBridgeTab(tab: any): Promise<void> {
 }
 
 async function detachBridge(): Promise<void> {
+  stopKeepalive();
   if (bridgedTabId !== null) {
     try {
       await chrome.debugger.detach({ tabId: bridgedTabId });
@@ -155,4 +177,34 @@ chrome.debugger.onDetach.addListener((source: any) => {
 
 chrome.action.onClicked.addListener((tab: any) => {
   void attachAndBridgeTab(tab);
+});
+
+chrome.tabs?.onUpdated?.addListener((tabId: number, changeInfo: any, tab: any) => {
+  if (tabId !== bridgedTabId || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (changeInfo.url || changeInfo.title) {
+    bridgedTabInfo = {
+      title: tab?.title ?? bridgedTabInfo.title,
+      url: tab?.url ?? bridgedTabInfo.url,
+    };
+    ws.send(
+      JSON.stringify({
+        method: 'Target.targetInfoChanged',
+        params: {
+          targetInfo: {
+            targetId: `tab-${bridgedTabId}`,
+            type: 'page',
+            title: bridgedTabInfo.title,
+            url: bridgedTabInfo.url,
+            attached: true,
+          },
+        },
+      })
+    );
+  }
+});
+
+chrome.alarms?.onAlarm?.addListener((alarm: any) => {
+  if (alarm?.name === KEEPALIVE_ALARM && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send('{"type":"bp-ping"}');
+  }
 });
