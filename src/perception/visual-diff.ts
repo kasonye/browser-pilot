@@ -237,6 +237,120 @@ export function encodePngBuffer(width: number, height: number, rgba: Uint8Array)
   ]);
 }
 
+/**
+ * Crops a lossless PNG Buffer to the clamped bounding rectangle (used for element-level
+ * visual baselines and component screenshots across both Chromium CDP and Firefox BiDi).
+ */
+export function cropPngBuffer(pngBuf: Buffer, rect: Rect): Buffer {
+  const decoded = decodePngBuffer(pngBuf);
+  const x1 = Math.max(0, Math.min(decoded.width - 1, Math.floor(rect.x)));
+  const y1 = Math.max(0, Math.min(decoded.height - 1, Math.floor(rect.y)));
+  const x2 = Math.max(x1 + 1, Math.min(decoded.width, Math.ceil(rect.x + rect.width)));
+  const y2 = Math.max(y1 + 1, Math.min(decoded.height, Math.ceil(rect.y + rect.height)));
+  const w = x2 - x1;
+  const h = y2 - y1;
+
+  const outRgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const srcStart = ((y1 + y) * decoded.width + x1) * 4;
+    const dstStart = y * w * 4;
+    outRgba.set(decoded.rgba.subarray(srcStart, srcStart + w * 4), dstStart);
+  }
+  return encodePngBuffer(w, h, outRgba);
+}
+
+/**
+ * Perceptual YIQ NTSC color difference (Kotsarenko & Ramos, 2010) — mirrors human visual sensitivity
+ * to luminance vs chrominance far better than naive Manhattan RGB difference.
+ */
+function yiqColorDelta(
+  rgbaA: Uint8Array,
+  rgbaB: Uint8Array,
+  idxA: number,
+  idxB: number,
+  yOnly = false
+): number {
+  const r = rgbaA[idxA] - rgbaB[idxB];
+  const g = rgbaA[idxA + 1] - rgbaB[idxB + 1];
+  const b = rgbaA[idxA + 2] - rgbaB[idxB + 2];
+  const y = r * 0.29889531 + g * 0.58662247 + b * 0.11448223;
+  if (yOnly) return y;
+  const i = r * 0.59597799 - g * 0.2741761 - b * 0.32180189;
+  const q = r * 0.21147017 - g * 0.52261711 + b * 0.31114694;
+  return 0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q;
+}
+
+function hasManySiblings(img: DecodedPng, x1: number, y1: number): boolean {
+  const x0 = Math.max(x1 - 1, 0);
+  const y0 = Math.max(y1 - 1, 0);
+  const x2 = Math.min(x1 + 1, img.width - 1);
+  const y2 = Math.min(y1 + 1, img.height - 1);
+  const baseIdx = (y1 * img.width + x1) * 4;
+  let zeroes = x1 === x0 || x1 === x2 || y1 === y0 || y1 === y2 ? 1 : 0;
+
+  for (let x = x0; x <= x2; x++) {
+    for (let y = y0; y <= y2; y++) {
+      if (x === x1 && y === y1) continue;
+      const idx = (y * img.width + x) * 4;
+      if (
+        img.rgba[baseIdx] === img.rgba[idx] &&
+        img.rgba[baseIdx + 1] === img.rgba[idx + 1] &&
+        img.rgba[baseIdx + 2] === img.rgba[idx + 2]
+      ) {
+        zeroes++;
+        if (zeroes > 2) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Vysniauskas (2009) anti-aliasing pixel detector:
+ * Distinguishes 1px subpixel font smoothing / curve anti-aliasing from genuine UI color/layout changes!
+ */
+function isAntialiasedPixel(imgA: DecodedPng, x1: number, y1: number, imgB: DecodedPng): boolean {
+  const x0 = Math.max(x1 - 1, 0);
+  const y0 = Math.max(y1 - 1, 0);
+  const x2 = Math.min(x1 + 1, imgA.width - 1);
+  const y2 = Math.min(y1 + 1, imgA.height - 1);
+  const pos = (y1 * imgA.width + x1) * 4;
+  let zeroes = x1 === x0 || x1 === x2 || y1 === y0 || y1 === y2 ? 1 : 0;
+  let min = 0;
+  let max = 0;
+  let minX = 0;
+  let minY = 0;
+  let maxX = 0;
+  let maxY = 0;
+
+  for (let x = x0; x <= x2; x++) {
+    for (let y = y0; y <= y2; y++) {
+      if (x === x1 && y === y1) continue;
+      const delta = yiqColorDelta(imgA.rgba, imgA.rgba, pos, (y * imgA.width + x) * 4, true);
+      if (delta === 0) {
+        zeroes++;
+        if (zeroes > 2) return false;
+      } else if (delta < min) {
+        min = delta;
+        minX = x;
+        minY = y;
+      } else if (delta > max) {
+        max = delta;
+        maxX = x;
+        maxY = y;
+      }
+    }
+  }
+
+  // Must sit strictly between a darker neighbor and a brighter neighbor (blended transition pixel!)
+  if (min === 0 || max === 0) return false;
+
+  return (
+    (hasManySiblings(imgA, minX, minY) && hasManySiblings(imgB, minX, minY)) ||
+    (hasManySiblings(imgA, maxX, maxY) && hasManySiblings(imgB, maxX, maxY))
+  );
+}
+
 export interface NodeVisualDiffOutput {
   width: number;
   height: number;
@@ -248,8 +362,8 @@ export interface NodeVisualDiffOutput {
 }
 
 /**
- * Pure Node.js CSP-immune pixel visual regression diff with optional dynamic region masking.
- * Never touches the target page's DOM/CSP and requires ZERO external image libraries.
+ * Pure Node.js CSP-immune perceptual YIQ + anti-aliasing-aware pixel visual regression diff
+ * with optional dynamic region masking. Zero external image libraries.
  */
 export function computeNodePngDiff(
   baselinePng: Buffer,
@@ -257,11 +371,15 @@ export function computeNodePngDiff(
   options?: {
     maskRects?: Rect[];
     colorThreshold?: number;
+    ignoreAntialiasing?: boolean;
   }
 ): NodeVisualDiffOutput {
   const imgA = decodePngBuffer(baselinePng);
   const imgB = decodePngBuffer(currentPng);
-  const threshold = options?.colorThreshold ?? 36;
+  // Map legacy colorThreshold (default 36 / 765) onto YIQ maxDelta (max possible YIQ distance = 35215)
+  const normRatio = Math.max(0.01, Math.min(1, (options?.colorThreshold ?? 36) / 360));
+  const maxYiqDelta = 35215 * normRatio * normRatio;
+  const ignoreAA = options?.ignoreAntialiasing !== false;
 
   const w = Math.max(1, Math.min(imgA.width, imgB.width));
   const h = Math.max(1, Math.min(imgA.height, imgB.height));
@@ -297,7 +415,6 @@ export function computeNodePngDiff(
       const iOut = rowOut + x * 4;
 
       if (masks.length > 0 && isMasked(x, y)) {
-        // Render masked dynamic zone in neutral diagonal hatch so reviewers clearly see ignored regions
         const stripe = ((x + y) & 7) < 3;
         outRgba[iOut] = stripe ? 148 : 203;
         outRgba[iOut + 1] = stripe ? 163 : 213;
@@ -306,21 +423,26 @@ export function computeNodePngDiff(
         continue;
       }
 
-      const delta =
-        Math.abs(imgA.rgba[iA] - imgB.rgba[iB]) +
-        Math.abs(imgA.rgba[iA + 1] - imgB.rgba[iB + 1]) +
-        Math.abs(imgA.rgba[iA + 2] - imgB.rgba[iB + 2]);
+      const delta = yiqColorDelta(imgA.rgba, imgB.rgba, iA, iB, false);
 
-      if (delta > threshold) {
-        diffPixels++;
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-        outRgba[iOut] = 255;
-        outRgba[iOut + 1] = 30;
-        outRgba[iOut + 2] = 86;
-        outRgba[iOut + 3] = 255;
+      if (delta > maxYiqDelta) {
+        if (ignoreAA && (isAntialiasedPixel(imgA, x, y, imgB) || isAntialiasedPixel(imgB, x, y, imgA))) {
+          // Soft amber tint for ignored anti-aliasing edge pixels
+          outRgba[iOut] = 253;
+          outRgba[iOut + 1] = 230;
+          outRgba[iOut + 2] = 138;
+          outRgba[iOut + 3] = 255;
+        } else {
+          diffPixels++;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+          outRgba[iOut] = 255;
+          outRgba[iOut + 1] = 30;
+          outRgba[iOut + 2] = 86;
+          outRgba[iOut + 3] = 255;
+        }
       } else {
         outRgba[iOut] = Math.round(imgB.rgba[iB] * 0.45 + 245 * 0.55);
         outRgba[iOut + 1] = Math.round(imgB.rgba[iB + 1] * 0.45 + 247 * 0.55);

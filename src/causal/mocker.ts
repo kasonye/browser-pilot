@@ -22,24 +22,58 @@ function compileUrlMatcher(pattern: string): (url: string) => boolean {
  * unrelated CSS/JS/images bypass interception completely with zero Node RTT overhead!
  */
 export function buildScopedFetchPatterns(
-  rules: Iterable<Pick<MockRuleInput, 'urlPattern'>>
-): Array<{ urlPattern: string; requestStage: 'Request' }> {
-  const unique = new Set<string>();
+  rules: Iterable<Pick<MockRuleInput, 'urlPattern' | 'stage' | 'patchJson'>>
+): Array<{ urlPattern: string; requestStage: 'Request' | 'Response' }> {
+  const unique = new Map<string, { urlPattern: string; requestStage: 'Request' | 'Response' }>();
   for (const r of rules) {
     const p = r.urlPattern.trim();
-    if (!p || p === '*' || p === '**') {
-      return [{ urlPattern: '*', requestStage: 'Request' }];
+    const requestStage: 'Request' | 'Response' = r.stage === 'Response' || r.patchJson ? 'Response' : 'Request';
+    const normalized = !p || p === '*' || p === '**' ? '*' : p.includes('*') ? p : `*${p}*`;
+    const key = `${requestStage}::${normalized}`;
+    if (!unique.has(key)) {
+      unique.set(key, { urlPattern: normalized, requestStage });
     }
-    unique.add(p.includes('*') ? p : `*${p}*`);
   }
   if (unique.size === 0) {
     return [{ urlPattern: '*', requestStage: 'Request' }];
   }
-  return Array.from(unique).map((urlPattern) => ({ urlPattern, requestStage: 'Request' as const }));
+  // If wildcard exists for a given stage, collapse narrower patterns for that same stage
+  const stages = new Set<'Request' | 'Response'>();
+  for (const entry of unique.values()) stages.add(entry.requestStage);
+  const out: Array<{ urlPattern: string; requestStage: 'Request' | 'Response' }> = [];
+  for (const stage of stages) {
+    if (unique.has(`${stage}::*`)) {
+      out.push({ urlPattern: '*', requestStage: stage });
+    } else {
+      for (const entry of unique.values()) {
+        if (entry.requestStage === stage) out.push(entry);
+      }
+    }
+  }
+  return out;
+}
+
+function deepMergeJson(target: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...target };
+  for (const [k, v] of Object.entries(patch)) {
+    if (
+      v &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      out[k] &&
+      typeof out[k] === 'object' &&
+      !Array.isArray(out[k])
+    ) {
+      out[k] = deepMergeJson(out[k] as Record<string, unknown>, v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 /**
- * Dual-Engine Live Network Route & Fault Chaos Injector:
+ * Dual-Engine Live Network Route, Fault Chaos & Response JSON Patching Engine:
  * Works seamlessly across BOTH Chromium CDP (Fetch.*) and Firefox WebDriver BiDi (network.addIntercept).
  * Uses scoped URL patterns so non-matching assets flow natively without round-tripping through Node.
  */
@@ -51,11 +85,13 @@ export class NetworkMocker {
 
   async addRule(pageSession: CdpSession, input: MockRuleInput): Promise<MockRuleInfo> {
     const id = `mock_${this.nextRuleNum++}`;
+    const stage: 'Request' | 'Response' = input.stage === 'Response' || input.patchJson ? 'Response' : 'Request';
     const rule: InternalMockRule = {
       ...input,
       id,
+      stage,
       method: input.method?.toUpperCase(),
-      status: input.status ?? 200,
+      status: input.status,
       contentType: input.contentType ?? 'application/json',
       hitCount: 0,
       matcher: compileUrlMatcher(input.urlPattern),
@@ -131,9 +167,13 @@ export class NetworkMocker {
     const requestId: string = params.requestId;
     const reqUrl: string = params.request?.url ?? '';
     const reqMethod: string = (params.request?.method ?? 'GET').toUpperCase();
+    const isResponseStage = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined;
+    const currentStage: 'Request' | 'Response' = isResponseStage ? 'Response' : 'Request';
 
     let matchedRule: InternalMockRule | undefined;
     for (const r of this.rules.values()) {
+      const ruleStage = r.stage ?? 'Request';
+      if (ruleStage !== currentStage) continue;
       if (r.method && r.method !== reqMethod) continue;
       if (r.times !== undefined && r.hitCount >= r.times) continue;
       if (r.matcher(reqUrl)) {
@@ -143,7 +183,8 @@ export class NetworkMocker {
     }
 
     if (!matchedRule) {
-      await session.send('Fetch.continueRequest', { requestId }).catch(() => {});
+      const continueMethod = isResponseStage ? 'Fetch.continueResponse' : 'Fetch.continueRequest';
+      await session.send(continueMethod, { requestId }).catch(() => {});
       return;
     }
 
@@ -163,6 +204,60 @@ export class NetworkMocker {
         await session.send('Fetch.failRequest', {
           requestId,
           errorReason: 'Failed',
+        });
+      } else if (isResponseStage) {
+        let origBodyText = '';
+        try {
+          const origBody = await session.send<{ body: string; base64Encoded: boolean }>(
+            'Fetch.getResponseBody',
+            { requestId },
+            3000
+          );
+          origBodyText = origBody.base64Encoded
+            ? Buffer.from(origBody.body, 'base64').toString('utf8')
+            : origBody.body;
+        } catch {
+          origBodyText = '';
+        }
+
+        let finalBody = matchedRule.body ?? origBodyText;
+        if (matchedRule.patchJson) {
+          try {
+            const parsed = JSON.parse(origBodyText || '{}');
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              finalBody = JSON.stringify(deepMergeJson(parsed as Record<string, unknown>, matchedRule.patchJson));
+            } else {
+              finalBody = JSON.stringify(matchedRule.patchJson);
+            }
+          } catch {
+            finalBody = JSON.stringify(matchedRule.patchJson);
+          }
+        }
+
+        const existingHeaders: Array<{ name: string; value: string }> = Array.isArray(params.responseHeaders)
+          ? params.responseHeaders.filter(
+              (h: { name: string }) =>
+                h.name.toLowerCase() !== 'content-length' &&
+                h.name.toLowerCase() !== 'content-encoding' &&
+                h.name.toLowerCase() !== 'transfer-encoding'
+            )
+          : [];
+        if (matchedRule.headers) {
+          for (const [name, value] of Object.entries(matchedRule.headers)) {
+            const idx = existingHeaders.findIndex((h) => h.name.toLowerCase() === name.toLowerCase());
+            if (idx >= 0) existingHeaders[idx].value = value;
+            else existingHeaders.push({ name, value });
+          }
+        }
+        if (!existingHeaders.some((h) => h.name.toLowerCase() === 'content-type')) {
+          existingHeaders.push({ name: 'Content-Type', value: matchedRule.contentType ?? 'application/json' });
+        }
+
+        await session.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: matchedRule.status ?? params.responseStatusCode ?? 200,
+          responseHeaders: existingHeaders,
+          body: Buffer.from(finalBody, 'utf8').toString('base64'),
         });
       } else {
         const headersMap: Record<string, string> = {
@@ -199,8 +294,10 @@ export class NetworkMocker {
       id: r.id,
       urlPattern: r.urlPattern,
       method: r.method,
-      status: r.status,
+      stage: r.stage,
+      status: r.status ?? 200,
       body: r.body,
+      patchJson: r.patchJson,
       contentType: r.contentType,
       headers: r.headers,
       delayMs: r.delayMs,

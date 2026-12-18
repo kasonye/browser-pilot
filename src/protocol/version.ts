@@ -6,4 +6,4 @@ declare const __BP_VERSION__: string | undefined;
  * Injected automatically from package.json by scripts/build.mjs.
  */
 export const BP_VERSION: string =
-  typeof __BP_VERSION__ !== 'undefined' ? __BP_VERSION__ : '0.8.0';
+  typeof __BP_VERSION__ !== 'undefined' ? __BP_VERSION__ : '1.0.0';

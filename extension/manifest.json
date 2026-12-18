@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Browser-Pilot Live Tab Bridge",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "description": "Zero-restart live Chrome tab CDP bridge for Browser-Pilot interactive AI testing.",
-  "permissions": ["debugger", "tabs", "activeTab", "alarms"],
+  "permissions": ["debugger", "tabs", "activeTab", "alarms", "storage"],
   "action": {
     "default_title": "Toggle Browser-Pilot Bridge on Active Tab"
   },

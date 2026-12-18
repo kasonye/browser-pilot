@@ -12,7 +12,7 @@ import { getBrowserPilotHome, launchManagedBrowser } from '../cdp/launcher.js';
 import type { CdpMultiplexer, CdpSession } from '../cdp/multiplexer.js';
 import { INPAGE_BUNDLE_SOURCE } from '../inpage/generated-bundle.js';
 import { PerceptionEngine } from '../perception/fusion.js';
-import { computeNodePngDiff } from '../perception/visual-diff.js';
+import { computeNodePngDiff, cropPngBuffer } from '../perception/visual-diff.js';
 import { BpError } from '../protocol/errors.js';
 import type {
   ActionCommand,
@@ -85,6 +85,8 @@ export class BrowserSession {
     enableLiveHud?: boolean;
     pace?: ActionPace;
     softErrorRules?: SessionOpenParams['softErrorRules'];
+    telemetryIgnorePatterns?: string[];
+    readyTimeoutMs?: number;
   }) {
     this.id = params.id;
     this.mode = params.mode;
@@ -104,14 +106,15 @@ export class BrowserSession {
     fs.mkdirSync(this.baselineDir, { recursive: true });
 
     this.perception = new PerceptionEngine();
-    this.telemetry = new TelemetryMonitor(params.softErrorRules);
+    this.telemetry = new TelemetryMonitor(params.softErrorRules, params.telemetryIgnorePatterns);
     this.mocker = new NetworkMocker();
     this.actuator = new ActionActuator(
       this.mux,
       this.perception,
       this.telemetry,
       params.enableLiveHud ?? true,
-      params.pace
+      params.pace,
+      params.readyTimeoutMs ?? 0
     );
     this.batchRunner = new GuardedBatchRunner(this.mux, this.perception, this.actuator);
     this.reporter = new TrajectoryReporter();
@@ -164,6 +167,8 @@ export class BrowserSession {
       enableLiveHud: !isHeadless,
       pace: params.pace,
       softErrorRules: params.softErrorRules,
+      telemetryIgnorePatterns: params.telemetryIgnorePatterns,
+      readyTimeoutMs: params.readyTimeoutMs,
     });
 
     await session.bootstrapTargets();
@@ -190,6 +195,8 @@ export class BrowserSession {
       cleanupFn: attached.detach,
       pace: params.pace,
       softErrorRules: params.softErrorRules,
+      telemetryIgnorePatterns: params.telemetryIgnorePatterns,
+      readyTimeoutMs: params.readyTimeoutMs,
     });
 
     await session.bootstrapTargets(params.targetUrlFilter);
@@ -430,6 +437,29 @@ export class BrowserSession {
   }
 
   async assert(options: AssertOptions): Promise<AssertResult> {
+    const pollTimeout = options.timeoutMs && options.timeoutMs > 0 ? Math.min(60_000, options.timeoutMs) : 0;
+    const deadline = Date.now() + pollTimeout;
+
+    let res: AssertResult;
+    let assertTarget: ResolvedTargetMeta | undefined;
+
+    while (true) {
+      const attempt = await this.evaluateAssertOnce(options);
+      res = attempt.result;
+      assertTarget = attempt.assertTarget;
+      if (res.passed || Date.now() >= deadline) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    this.reporter.recordAssertion(res, options, assertTarget);
+    return res;
+  }
+
+  private async evaluateAssertOnce(
+    options: AssertOptions
+  ): Promise<{ result: AssertResult; assertTarget?: ResolvedTargetMeta }> {
     const snap = await this.observe({ full: true });
     const checks: AssertResult['checks'] = [];
 
@@ -451,8 +481,11 @@ export class BrowserSession {
 
     if (options.hiddenText) {
       const needle = options.hiddenText.toLowerCase();
+      // Check across the ENTIRE rendered page (not just viewport) so offscreen visible text isn't falsely treated as hidden!
       const stillVisible = snap.nodes.some(
-        (n) => !n.occluded && n.inViewport && n.name.toLowerCase().includes(needle)
+        (n) =>
+          !n.occluded &&
+          (n.name.toLowerCase().includes(needle) || (n.value ?? '').toLowerCase().includes(needle))
       );
       checks.push({
         name: 'hiddenText',
@@ -573,7 +606,12 @@ export class BrowserSession {
       const vdiff = await this.diffBaseline(
         options.visualBaseline,
         options.diffOutPath,
-        options.maskRefs
+        options.maskRefs,
+        {
+          fullPage: Boolean(options.fullPageVisual),
+          visualRef: options.visualRef,
+          ignoreAntialiasing: options.ignoreAntialiasing !== false,
+        }
       );
       const ok = vdiff.diffPercent <= maxPct;
       checks.push({
@@ -607,13 +645,26 @@ export class BrowserSession {
       });
     }
 
+    if (options.maxLcpMs !== undefined) {
+      const actualLcp = snap.perfMetrics?.lcpMs;
+      const ok = actualLcp === undefined || actualLcp <= options.maxLcpMs;
+      checks.push({
+        name: `maxLcpMs(${options.maxLcpMs}ms)`,
+        passed: ok,
+        detail:
+          actualLcp !== undefined
+            ? `Largest Contentful Paint LCP=${actualLcp}ms (limit <= ${options.maxLcpMs}ms)`
+            : 'LCP not reported by browser yet',
+      });
+    }
+
     const passed = checks.length > 0 && checks.every((c) => c.passed);
     const lines = [
       `[Assert] ${passed ? 'PASS' : 'FAIL'}${options.note ? ` (${options.note})` : ''}`,
       ...checks.map((c) => `  ${c.passed ? '[OK]' : '[FAIL]'} ${c.name}: ${c.detail}`),
     ];
 
-    const res: AssertResult = {
+    const result: AssertResult = {
       passed,
       checks,
       formatted: lines.join('\n'),
@@ -634,12 +685,12 @@ export class BrowserSession {
           placeholder: found.placeholder,
           interactiveSource: found.interactiveSource,
           ordinal: found.ordinal,
+          ...(found.framePath ? { framePath: found.framePath } : {}),
         };
       }
     }
 
-    this.reporter.recordAssertion(res, options, assertTarget);
-    return res;
+    return { result, assertTarget };
   }
 
   listTabs(): Array<{ index: number; targetId: string; title: string; url: string; active: boolean }> {
@@ -693,17 +744,173 @@ export class BrowserSession {
   }
 
   async newTab(url = 'about:blank'): Promise<{ index: number; url: string }> {
+    let createdTargetId = '';
+    const attachPromise = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        this.mux.removeListener('targetAttached', onAttach);
+        resolve();
+      }, 2500);
+      const onAttach = (sub: CdpSession) => {
+        if (sub.targetInfo?.type === 'page' && (!createdTargetId || sub.targetInfo.targetId === createdTargetId)) {
+          clearTimeout(timer);
+          this.mux.removeListener('targetAttached', onAttach);
+          resolve();
+        }
+      };
+      this.mux.on('targetAttached', onAttach);
+    });
+
     const created = await this.mux.rootSession.send<{ targetId: string }>('Target.createTarget', {
       url,
     });
-    await new Promise((r) => setTimeout(r, 80));
+    createdTargetId = created.targetId;
+
+    // Wait for Target.attachedToTarget event (if not already present in mux)
+    if (!this.mux.getPageSessions().some((p) => p.targetInfo?.targetId === createdTargetId)) {
+      await attachPromise;
+    }
+
     const pages = this.mux.getPageSessions();
-    const foundIdx = pages.findIndex((p) => p.targetInfo?.targetId === created.targetId);
+    const foundIdx = pages.findIndex((p) => p.targetInfo?.targetId === createdTargetId);
     if (foundIdx >= 0) {
       await this.switchTab(foundIdx);
       return { index: foundIdx, url };
     }
-    return { index: pages.length - 1, url };
+    return { index: Math.max(0, pages.length - 1), url };
+  }
+
+  async closeTab(indexOrQuery?: number | string): Promise<{ closedTargetId: string; remainingTabs: number }> {
+    const pages = this.mux.getPageSessions();
+    if (pages.length <= 1) {
+      throw new BpError('INVALID_PARAMS', 'Cannot close the last remaining browser tab; use session close instead.');
+    }
+
+    let chosenIdx = -1;
+    if (indexOrQuery === undefined || indexOrQuery === '') {
+      chosenIdx = pages.indexOf(this.getActivePage());
+    } else if (typeof indexOrQuery === 'number') {
+      chosenIdx = indexOrQuery;
+    } else {
+      const asNum = Number(indexOrQuery);
+      if (Number.isInteger(asNum) && String(asNum) === indexOrQuery.trim()) {
+        chosenIdx = asNum;
+      } else {
+        chosenIdx = pages.findIndex(
+          (p) =>
+            p.targetInfo?.url.includes(indexOrQuery) ||
+            p.targetInfo?.title.toLowerCase().includes(indexOrQuery.toLowerCase())
+        );
+      }
+    }
+
+    if (chosenIdx < 0 || chosenIdx >= pages.length) {
+      throw new BpError('INVALID_PARAMS', `Tab "${String(indexOrQuery)}" not found (${pages.length} tabs open)`);
+    }
+
+    const target = pages[chosenIdx];
+    const targetId = target.targetInfo?.targetId ?? '';
+    if (!targetId) {
+      throw new BpError('CDP_ERROR', 'Target tab has no targetId');
+    }
+
+    await this.mux.rootSession.send('Target.closeTarget', { targetId });
+    // Brief yield for Target.detachedFromTarget event
+    await new Promise((r) => setTimeout(r, 60));
+    const remaining = this.mux.getPageSessions();
+    if (this.activePageSession === target && remaining.length > 0) {
+      this.activePageSession = remaining[Math.max(0, Math.min(chosenIdx, remaining.length - 1))];
+      this.perception.resetNavigationState();
+    }
+    return { closedTargetId: targetId, remainingTabs: remaining.length };
+  }
+
+  async manageCookies(opts: {
+    action?: 'list' | 'set' | 'clear';
+    domain?: string;
+    name?: string;
+    cookies?: any[];
+  }): Promise<{ cookies?: any[]; cleared?: boolean; setCount?: number }> {
+    const page = this.getActivePage();
+    const action = opts.action ?? 'list';
+    if (action === 'clear') {
+      if (opts.name || opts.domain) {
+        await page.send('Network.deleteCookies', {
+          ...(opts.name ? { name: opts.name } : {}),
+          ...(opts.domain ? { domain: opts.domain } : {}),
+        });
+      } else {
+        await page.send('Network.clearBrowserCookies');
+      }
+      return { cleared: true };
+    }
+    if (action === 'set' && Array.isArray(opts.cookies)) {
+      await page.send('Network.setCookies', { cookies: opts.cookies });
+      return { setCount: opts.cookies.length };
+    }
+    const { cookies = [] } = await page.send<{ cookies: any[] }>('Network.getAllCookies');
+    const filtered = opts.domain
+      ? cookies.filter((c: any) => String(c.domain ?? '').includes(opts.domain!))
+      : cookies;
+    return { cookies: filtered };
+  }
+
+  async manageStorage(opts: {
+    storageType?: 'local' | 'session';
+    action?: 'get' | 'set' | 'remove' | 'clear';
+    key?: string;
+    value?: string;
+  }): Promise<Record<string, unknown>> {
+    const page = this.getActivePage();
+    const targetObj = opts.storageType === 'session' ? 'sessionStorage' : 'localStorage';
+    const action = opts.action ?? 'get';
+
+    if (action === 'clear') {
+      await page.send('Runtime.evaluate', { expression: `${targetObj}.clear()` });
+      return { storageType: opts.storageType ?? 'local', cleared: true };
+    }
+    if (action === 'set' && opts.key !== undefined) {
+      await page.send('Runtime.evaluate', {
+        expression: `${targetObj}.setItem(${JSON.stringify(opts.key)}, ${JSON.stringify(opts.value ?? '')})`,
+      });
+      return { storageType: opts.storageType ?? 'local', key: opts.key, set: true };
+    }
+    if (action === 'remove' && opts.key !== undefined) {
+      await page.send('Runtime.evaluate', {
+        expression: `${targetObj}.removeItem(${JSON.stringify(opts.key)})`,
+      });
+      return { storageType: opts.storageType ?? 'local', key: opts.key, removed: true };
+    }
+    const evalRes = await page.send<{ result?: { value?: Record<string, string> } }>('Runtime.evaluate', {
+      expression: `Object.fromEntries(Object.entries(${targetObj}))`,
+      returnByValue: true,
+    });
+    return { storageType: opts.storageType ?? 'local', entries: evalRes.result?.value ?? {} };
+  }
+
+  /**
+   * MCP-friendly Human-in-the-Loop handoff: waits for the user to complete manual login/2FA/CAPTCHA
+   * in the live browser window until `waitForUrl` / `waitForText` / `waitForHidden` is satisfied.
+   */
+  async waitForHandoff(opts: {
+    message?: string;
+    waitForUrl?: string;
+    waitForText?: string;
+    waitForHidden?: string;
+    timeoutMs?: number;
+  }): Promise<{ completed: boolean; message: string; snapshot: SnapshotResult }> {
+    const msg = opts.message ?? 'Human-in-the-loop pause: complete verification in browser.';
+    if (opts.waitForUrl || opts.waitForText || opts.waitForHidden) {
+      await this.act({
+        op: 'wait',
+        waitForUrl: opts.waitForUrl,
+        waitForText: opts.waitForText,
+        waitForHidden: opts.waitForHidden,
+        timeoutMs: Math.min(300_000, Math.max(5000, opts.timeoutMs ?? 120_000)),
+        expectEffect: false,
+      });
+    }
+    const snapshot = await this.observe({ full: true });
+    return { completed: true, message: msg, snapshot };
   }
 
   async saveStorageState(filePath: string): Promise<string> {
@@ -745,7 +952,7 @@ export class BrowserSession {
     }
 
     const state: StorageStateFile = { cookies, origins };
-    fs.writeFileSync(absPath, JSON.stringify(state, null, 2), 'utf8');
+    fs.writeFileSync(absPath, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
     return absPath;
   }
 
@@ -830,13 +1037,60 @@ export class BrowserSession {
       });
     }
 
-    if (opts.offline !== undefined) {
+    if (
+      opts.offline !== undefined ||
+      opts.networkPreset !== undefined ||
+      opts.latencyMs !== undefined ||
+      opts.downloadKbps !== undefined ||
+      opts.uploadKbps !== undefined
+    ) {
+      const presetMap = {
+        'slow-3g': { offline: false, latency: 400, down: (500 * 1024) / 8, up: (500 * 1024) / 8 },
+        'fast-3g': { offline: false, latency: 150, down: (1600 * 1024) / 8, up: (750 * 1024) / 8 },
+        offline: { offline: true, latency: 0, down: 0, up: 0 },
+        online: { offline: false, latency: 0, down: -1, up: -1 },
+      };
+      const preset = opts.networkPreset ? presetMap[opts.networkPreset] : undefined;
       await page.send('Network.emulateNetworkConditions', {
-        offline: opts.offline,
-        latency: 0,
-        downloadThroughput: -1,
-        uploadThroughput: -1,
+        offline: opts.offline ?? preset?.offline ?? false,
+        latency: opts.latencyMs ?? preset?.latency ?? 0,
+        downloadThroughput:
+          opts.downloadKbps !== undefined ? (opts.downloadKbps * 1024) / 8 : (preset?.down ?? -1),
+        uploadThroughput:
+          opts.uploadKbps !== undefined ? (opts.uploadKbps * 1024) / 8 : (preset?.up ?? -1),
       });
+    }
+
+    if (opts.extraHeaders && Object.keys(opts.extraHeaders).length > 0) {
+      await page.send('Network.setExtraHTTPHeaders', { headers: opts.extraHeaders }).catch(() => {});
+    }
+
+    if (opts.geolocation) {
+      await page
+        .send('Emulation.setGeolocationOverride', {
+          latitude: opts.geolocation.latitude,
+          longitude: opts.geolocation.longitude,
+          accuracy: opts.geolocation.accuracy ?? 50,
+        })
+        .catch(() => {});
+    }
+
+    if (Array.isArray(opts.permissions) && opts.permissions.length > 0) {
+      const curOrigin = page.targetInfo?.url
+        ? (() => {
+            try {
+              return new URL(page.targetInfo!.url).origin;
+            } catch {
+              return undefined;
+            }
+          })()
+        : undefined;
+      await this.mux.rootSession
+        .send('Browser.grantPermissions', {
+          permissions: opts.permissions,
+          ...(curOrigin && curOrigin !== 'null' ? { origin: curOrigin } : {}),
+        })
+        .catch(() => {});
     }
 
     if (opts.timezoneId !== undefined) {
@@ -855,6 +1109,7 @@ export class BrowserSession {
       this.actuator.setPace(opts.pace);
     }
 
+    this.reporter.recordEmulation(opts);
     return opts;
   }
 
@@ -866,18 +1121,22 @@ export class BrowserSession {
     return policy ?? { cleared: true };
   }
 
-  async saveBaseline(name: string): Promise<{ name: string; filePath: string }> {
+  async saveBaseline(
+    name: string,
+    opts?: { fullPage?: boolean; visualRef?: string }
+  ): Promise<{ name: string; filePath: string }> {
     const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const filePath = path.join(this.baselineDir, `${safeName}.png`);
-    const b64 = await this.captureCleanPngBase64();
-    fs.writeFileSync(filePath, Buffer.from(b64, 'base64'));
+    const pngBuf = await this.captureBaselinePngBuffer(opts);
+    fs.writeFileSync(filePath, pngBuf);
     return { name: safeName, filePath };
   }
 
   async diffBaseline(
     name: string,
     outDiffPath?: string,
-    maskRefs?: string[]
+    maskRefs?: string[],
+    opts?: { fullPage?: boolean; visualRef?: string; ignoreAntialiasing?: boolean }
   ): Promise<VisualDiffResult> {
     const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const baselinePath = path.join(this.baselineDir, `${safeName}.png`);
@@ -890,38 +1149,51 @@ export class BrowserSession {
     }
 
     const baselineBuf = fs.readFileSync(baselinePath);
-    const currentB64 = await this.captureCleanPngBase64();
-    const currentBuf = Buffer.from(currentB64, 'base64');
+    const currentBuf = await this.captureBaselinePngBuffer(opts);
 
-    // Resolve optional dynamic mask regions (scaled by devicePixelRatio for HiDPI accuracy!)
+    // Resolve LIVE dynamic mask regions right before comparison (accurate even after scrolling!)
     let maskRects: Rect[] | undefined;
-    if (maskRefs && maskRefs.length > 0) {
+    if (maskRefs && maskRefs.length > 0 && !opts?.visualRef) {
       const page = this.getActivePage();
-      const dprEval = await page
-        .send<{ result?: { value?: number } }>('Runtime.evaluate', {
-          expression: 'window.devicePixelRatio || 1',
-          returnByValue: true,
-        })
-        .catch(() => null);
-      const dpr = Number(dprEval?.result?.value) || 1;
-
-      const resolved: Rect[] = [];
+      const bpIds: number[] = [];
+      const fallbackBoxes: Array<Rect | undefined> = [];
       for (const ref of maskRefs) {
         const binding = this.perception.getBinding(ref);
-        if (binding?.node.box && binding.node.box.width > 0 && binding.node.box.height > 0) {
-          resolved.push({
-            x: binding.node.box.x * dpr,
-            y: binding.node.box.y * dpr,
-            width: binding.node.box.width * dpr,
-            height: binding.node.box.height * dpr,
-          });
+        if (binding) {
+          bpIds.push(binding.bpId);
+          fallbackBoxes.push(binding.node.box);
         }
       }
-      if (resolved.length > 0) maskRects = resolved;
+      if (bpIds.length > 0) {
+        const liveEval = await page
+          .send<{ result?: { value?: { rects: Array<Rect | null>; dpr: number } } }>('Runtime.evaluate', {
+            expression: `({ rects: window.__bp?.getLiveRects(${JSON.stringify(bpIds)}) ?? [], dpr: window.devicePixelRatio || 1 })`,
+            returnByValue: true,
+          })
+          .catch(() => null);
+        const dpr = Number(liveEval?.result?.value?.dpr) || 1;
+        const liveRects = liveEval?.result?.value?.rects ?? [];
+        const resolved: Rect[] = [];
+        for (let i = 0; i < bpIds.length; i++) {
+          const box = liveRects[i] ?? fallbackBoxes[i];
+          if (box && box.width > 0 && box.height > 0) {
+            resolved.push({
+              x: box.x * dpr,
+              y: box.y * dpr,
+              width: box.width * dpr,
+              height: box.height * dpr,
+            });
+          }
+        }
+        if (resolved.length > 0) maskRects = resolved;
+      }
     }
 
-    // Pure Node.js CSP-immune PNG pixel visual diff (zero external deps, works on strict img-src 'self' sites!)
-    const raw = computeNodePngDiff(baselineBuf, currentBuf, { maskRects });
+    // Pure Node.js CSP-immune YIQ + anti-aliasing-aware PNG pixel visual diff
+    const raw = computeNodePngDiff(baselineBuf, currentBuf, {
+      maskRects,
+      ignoreAntialiasing: opts?.ignoreAntialiasing !== false,
+    });
 
     let savedDiffPath: string | undefined;
     if (outDiffPath || raw.diffPixels > 0) {
@@ -945,13 +1217,49 @@ export class BrowserSession {
     };
   }
 
-  private async captureCleanPngBase64(): Promise<string> {
+  private async captureBaselinePngBuffer(opts?: { fullPage?: boolean; visualRef?: string }): Promise<Buffer> {
     const page = this.getActivePage();
     await this.initializeTargetSession(page);
     await page.send('Runtime.evaluate', { expression: 'window.__bp?.setHudVisibility(false)' }).catch(() => {});
     try {
-      const shot = await page.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
-      return shot.data;
+      let cropRect: Rect | undefined;
+      let dpr = 1;
+      if (opts?.visualRef) {
+        const binding = this.perception.getBinding(opts.visualRef);
+        if (!binding) {
+          throw new BpError('REF_NOT_FOUND', `Visual target ref "${opts.visualRef}" not found.`);
+        }
+        // Ensure target element is scrolled inside the viewport before element-scoped visual baseline/diff capture!
+        await page
+          .send('Runtime.evaluate', {
+            expression: `window.__bp?.scrollElementIntoSafeView(${binding.bpId})`,
+            returnByValue: true,
+          })
+          .catch(() => null);
+        const liveEval = await page
+          .send<{ result?: { value?: { rect: Rect | null; dpr: number } } }>('Runtime.evaluate', {
+            expression: `({ rect: window.__bp?.getLiveRects([${binding.bpId}])?.[0] ?? null, dpr: window.devicePixelRatio || 1 })`,
+            returnByValue: true,
+          })
+          .catch(() => null);
+        dpr = Number(liveEval?.result?.value?.dpr) || 1;
+        cropRect = liveEval?.result?.value?.rect ?? binding.node.box;
+      }
+
+      const shot = await page.send<{ data: string }>('Page.captureScreenshot', {
+        format: 'png',
+        ...(opts?.fullPage && !opts?.visualRef ? { captureBeyondViewport: true } : {}),
+      });
+      const buf = Buffer.from(shot.data, 'base64');
+      if (cropRect && cropRect.width >= 2 && cropRect.height >= 2) {
+        return cropPngBuffer(buf, {
+          x: cropRect.x * dpr,
+          y: cropRect.y * dpr,
+          width: cropRect.width * dpr,
+          height: cropRect.height * dpr,
+        });
+      }
+      return buf;
     } finally {
       await page.send('Runtime.evaluate', { expression: 'window.__bp?.setHudVisibility(true)' }).catch(() => {});
     }
@@ -1021,6 +1329,10 @@ export class BrowserSession {
 
   inspectWebSockets(options?: { last?: number; urlFilter?: string }): WebSocketFrameEntry[] {
     return this.telemetry.inspectWebSockets(options);
+  }
+
+  exportHar(outPath: string): { path: string; entryCount: number } {
+    return this.telemetry.exportHar(outPath);
   }
 
   exportReport(options: { htmlPath?: string; specPath?: string }): { htmlPath?: string; specPath?: string } {

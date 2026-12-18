@@ -25,10 +25,13 @@ export function formatSnapshotText(
   if (result.somImagePath) {
     lines.push(`[SoM Visual] ${result.somImagePath}`);
   }
+  if (result.screenshotPath) {
+    lines.push(`[Screenshot] ${result.screenshotPath}`);
+  }
 
   if (result.uiAnomalies && result.uiAnomalies.length > 0) {
     lines.push(`[UI Anomalies] ${result.uiAnomalies.length} rendering smell(s) detected:`);
-    for (const ua of result.uiAnomalies.slice(0, 6)) {
+    for (const ua of result.uiAnomalies.slice(0, 8)) {
       lines.push(`  ! [${ua.kind}]${ua.ref ? ` (${ua.ref})` : ''} ${ua.detail}`);
     }
   }
@@ -40,7 +43,8 @@ export function formatSnapshotText(
         !n.occluded &&
         (n.name.toLowerCase().includes(query) ||
           (n.value && n.value.toLowerCase().includes(query)) ||
-          (n.placeholder && n.placeholder.toLowerCase().includes(query)))
+          (n.placeholder && n.placeholder.toLowerCase().includes(query)) ||
+          (n.errorMessage && n.errorMessage.toLowerCase().includes(query)))
     );
     lines.push(`[Search "${options.find}"] ${matched.length} match(es):`);
     for (const n of matched.slice(0, options.maxNodes ?? 80)) {
@@ -93,14 +97,15 @@ export function formatSnapshotText(
   const renderItems =
     options?.noFold || options?.scopeRef
       ? visibleNodes.map((node) => ({ kind: 'node' as const, node }))
-      : foldHomogeneousTableRows(visibleNodes);
+      : foldHomogeneousRepeatingBlocks(visibleNodes);
 
   const sliced = renderItems.slice(0, maxNodes);
   for (const item of sliced) {
     if (item.kind === 'folded') {
       const pad = '  '.repeat(Math.min(6, Math.max(0, item.depth - baseDepth)));
+      const noun = item.blockRole === 'row' ? 'rows' : 'items';
       lines.push(
-        `${pad}... [${item.foldedRowCount} homogeneous rows folded (${item.firstRef}..${item.lastRef}); use --find "<keyword>" or --no-fold to inspect]`
+        `${pad}... [${item.foldedCount} homogeneous ${noun} folded (${item.firstRef}..${item.lastRef}); use --find "<keyword>" or --no-fold to inspect]`
       );
     } else {
       const relDepth = Math.min(6, Math.max(0, item.node.depth - baseDepth));
@@ -109,7 +114,7 @@ export function formatSnapshotText(
   }
 
   if (renderItems.length > maxNodes) {
-    lines.push(`  ... (${renderItems.length - maxNodes} more items truncated; use --find or --scope)`);
+    lines.push(`  ... (${renderItems.length - maxNodes} more items truncated; use --find, --scope, or --interactive)`);
   }
 
   return lines.join('\n');
@@ -117,14 +122,15 @@ export function formatSnapshotText(
 
 type RenderItem =
   | { kind: 'node'; node: SemanticNode }
-  | { kind: 'folded'; depth: number; foldedRowCount: number; firstRef: string; lastRef: string };
+  | { kind: 'folded'; blockRole: 'row' | 'listitem'; depth: number; foldedCount: number; firstRef: string; lastRef: string };
 
 /**
- * Pattern-Aware Table & List Folding:
- * Collapses middle rows of large data tables (>= 8 data rows) into a 1-line summary
- * while preserving header rows, first 3 rows, last row, and ALL post-table pagination/footer controls.
+ * Pattern-Aware Table & List/Card Folding:
+ * Collapses middle items of large repeating data tables (`role="row"`) AND repeating card/feed lists
+ * (`role="listitem"`) with >= 8 data entries into a 1-line summary while preserving header rows,
+ * first 3 items, last item, and ALL post-table pagination/footer controls.
  */
-function foldHomogeneousTableRows(nodes: SemanticNode[]): RenderItem[] {
+function foldHomogeneousRepeatingBlocks(nodes: SemanticNode[]): RenderItem[] {
   const out: RenderItem[] = [];
   let i = 0;
 
@@ -150,37 +156,35 @@ function foldHomogeneousTableRows(nodes: SemanticNode[]): RenderItem[] {
 
   while (i < nodes.length) {
     const curr = nodes[i];
-    if (curr.role !== 'row') {
+    if (curr.role !== 'row' && curr.role !== 'listitem') {
       out.push({ kind: 'node', node: curr });
       i++;
       continue;
     }
 
-    // Collect contiguous sibling `row` blocks at the same depth & parentRef
-    const rowBlocks: Array<{ start: number; end: number; isHeader: boolean }> = [];
+    const targetRole = curr.role;
+    const blocks: Array<{ start: number; end: number; isHeader: boolean }> = [];
     let cursor = i;
     while (cursor < nodes.length) {
-      const rowCand = nodes[cursor];
-      if (
-        rowCand.role !== 'row' ||
-        rowCand.depth !== curr.depth ||
-        rowCand.parentRef !== curr.parentRef
-      ) {
+      const cand = nodes[cursor];
+      if (cand.role !== targetRole || cand.depth !== curr.depth || cand.parentRef !== curr.parentRef) {
         break;
       }
       const blockEnd = collectSubtreeEnd(cursor);
       let isHeader = false;
-      for (let k = cursor + 1; k < blockEnd; k++) {
-        if (nodes[k].role === 'columnheader') {
-          isHeader = true;
-          break;
+      if (targetRole === 'row') {
+        for (let k = cursor + 1; k < blockEnd; k++) {
+          if (nodes[k].role === 'columnheader') {
+            isHeader = true;
+            break;
+          }
         }
       }
-      rowBlocks.push({ start: cursor, end: blockEnd, isHeader });
+      blocks.push({ start: cursor, end: blockEnd, isHeader });
       cursor = blockEnd;
     }
 
-    const dataBlocks = rowBlocks.filter((b) => !b.isHeader);
+    const dataBlocks = blocks.filter((b) => !b.isHeader);
     if (dataBlocks.length < 8) {
       for (let k = i; k < cursor; k++) {
         out.push({ kind: 'node', node: nodes[k] });
@@ -190,14 +194,14 @@ function foldHomogeneousTableRows(nodes: SemanticNode[]): RenderItem[] {
     }
 
     // Emit header blocks
-    for (const b of rowBlocks) {
+    for (const b of blocks) {
       if (!b.isHeader) break;
       for (let k = b.start; k < b.end; k++) {
         out.push({ kind: 'node', node: nodes[k] });
       }
     }
 
-    // Emit first 3 data rows
+    // Emit first 3 data entries
     for (let d = 0; d < 3; d++) {
       const b = dataBlocks[d];
       for (let k = b.start; k < b.end; k++) {
@@ -205,19 +209,20 @@ function foldHomogeneousTableRows(nodes: SemanticNode[]): RenderItem[] {
       }
     }
 
-    // Fold middle rows [3 .. len - 2]
+    // Fold middle entries [3 .. len - 2]
     const firstFoldedBlock = dataBlocks[3];
     const lastFoldedBlock = dataBlocks[dataBlocks.length - 2];
     const foldedCount = dataBlocks.length - 4;
     out.push({
       kind: 'folded',
+      blockRole: targetRole,
       depth: curr.depth,
-      foldedRowCount: foldedCount,
+      foldedCount,
       firstRef: nodes[firstFoldedBlock.start].ref,
       lastRef: nodes[lastFoldedBlock.end - 1].ref,
     });
 
-    // Emit last data row
+    // Emit last data entry
     const tailBlock = dataBlocks[dataBlocks.length - 1];
     for (let k = tailBlock.start; k < tailBlock.end; k++) {
       out.push({ kind: 'node', node: nodes[k] });
@@ -269,6 +274,7 @@ export function formatSingleNode(node: SemanticNode, indentLevel = 0): string {
   if (node.states.selected) flags.push('selected');
   if (node.states.required) flags.push('required');
   if (node.states.invalid) flags.push('invalid');
+  if (node.errorMessage) flags.push(`error="${node.errorMessage.slice(0, 60).replace(/"/g, '\\"')}"`);
   if (node.states.readonly) flags.push('readonly');
   if (node.states.focused) flags.push('focused');
   if (!node.inViewport) flags.push('offscreen');
@@ -329,6 +335,9 @@ export function computeSnapshotDelta(
     }
     if (Boolean(prev.states.invalid) !== Boolean(curr.states.invalid)) {
       diffs.push(curr.states.invalid ? 'marked invalid' : 'valid');
+    }
+    if ((prev.errorMessage ?? '') !== (curr.errorMessage ?? '')) {
+      diffs.push(curr.errorMessage ? `error: "${curr.errorMessage}"` : 'error cleared');
     }
     if (Boolean(prev.states.selected) !== Boolean(curr.states.selected)) {
       diffs.push(curr.states.selected ? 'selected' : 'unselected');

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getBrowserPilotHome, removeDirBestEffort, type LaunchedBrowser } from '../cdp/launcher.js';
+import { getBrowserPilotHome, removeDirBestEffortAsync, type LaunchedBrowser } from '../cdp/launcher.js';
 import { CdpMultiplexer } from '../cdp/multiplexer.js';
 import { BpError } from '../protocol/errors.js';
 import type { SessionOpenParams } from '../protocol/ipc.js';
@@ -118,6 +118,27 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.mkdirSync(downloadDir, { recursive: true });
 
+  const autoDownloadMimes = [
+    'application/pdf',
+    'application/octet-stream',
+    'text/csv',
+    'text/plain',
+    'application/json',
+    'application/xml',
+    'text/xml',
+    'application/zip',
+    'application/gzip',
+    'application/x-tar',
+    'application/rtf',
+    'image/png',
+    'image/jpeg',
+    'image/svg+xml',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ].join(',');
+
   // Configure clean automation-friendly Firefox preferences enabling WebDriver BiDi (protocol = 1)
   // plus silent auto-downloads into ~/.browser-pilot/downloads/<sessionId>
   const prefs = [
@@ -133,7 +154,7 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
     'user_pref("browser.download.manager.showWhenStarting", false);',
     `user_pref("browser.download.dir", ${JSON.stringify(downloadDir)});`,
     'user_pref("pdfjs.disabled", true);',
-    'user_pref("browser.helperApps.neverAsk.saveToDisk", "application/pdf,application/octet-stream,text/csv,text/plain,application/json,application/zip,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.wordprocessingml.document");',
+    `user_pref("browser.helperApps.neverAsk.saveToDisk", ${JSON.stringify(autoDownloadMimes)});`,
   ];
   fs.writeFileSync(path.join(userDataDir, 'user.js'), prefs.join('\n') + '\n', 'utf8');
 
@@ -167,6 +188,7 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline && !wsEndpoint) {
     if (child.exitCode !== null) {
+      if (ephemeralRoot) await removeDirBestEffortAsync(ephemeralRoot);
       throw new BpError(
         'BROWSER_LAUNCH_FAILED',
         `Firefox exited prematurely (code ${child.exitCode}). Logs: ${stderrLogs.join('').slice(0, 500)}`,
@@ -178,13 +200,17 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
 
   if (!wsEndpoint) {
     child.kill();
+    if (ephemeralRoot) await removeDirBestEffortAsync(ephemeralRoot);
     throw new BpError(
       'BROWSER_LAUNCH_FAILED',
       `Timed out waiting for Firefox WebDriver BiDi endpoint. Logs: ${stderrLogs.join('').slice(0, 500)}`
     );
   }
 
-  const transport = await FirefoxBiDiBridgeTransport.connect(wsEndpoint);
+  const transport = await FirefoxBiDiBridgeTransport.connect(wsEndpoint, 20_000, {
+    acceptInsecureCerts: options.ignoreHTTPSErrors !== false,
+    headless: Boolean(options.headless),
+  });
   const mux = new CdpMultiplexer(transport);
 
   let closed = false;
@@ -207,7 +233,7 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
         new Promise<void>((res) => setTimeout(res, 600)),
       ]);
       if (ephemeralRoot) {
-        removeDirBestEffort(ephemeralRoot);
+        await removeDirBestEffortAsync(ephemeralRoot);
       }
     }
   };

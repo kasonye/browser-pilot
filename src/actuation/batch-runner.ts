@@ -9,7 +9,7 @@ import type { ActionActuator } from './actuator.js';
  * while enforcing 3 strict hardware-style Circuit-Breaker Invariants before every step:
  *  1. Previous step succeeded cleanly (status === 'OK', zero NO_EFFECT, zero API/Soft/Console errors)
  *  2. No unexpected modal dialog hijacked focus outside the target scope
- *  3. Next step's target ref still exists, is enabled, and is unoccluded
+ *  3. Next step's target ref (or mid-batch semantic `target` query) exists, is enabled, and is unoccluded
  */
 export class GuardedBatchRunner {
   constructor(
@@ -32,7 +32,7 @@ export class GuardedBatchRunner {
       .find((n) => n.role === 'dialog' || n.role === 'alertdialog')?.ref;
 
     for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
+      let step = steps[i];
 
       if (i > 0) {
         const prev = stepReceipts[i - 1];
@@ -46,6 +46,20 @@ export class GuardedBatchRunner {
             }`,
           };
           break;
+        }
+
+        // Resolve optional semantic target query dynamically against post-step DOM (e.g. confirm button inside newly opened modal!)
+        if (!step.ref && step.target) {
+          const matched = this.perception.resolveSemanticTarget(step.target);
+          if (matched) {
+            step = { ...step, ref: matched.ref };
+          } else {
+            circuitBrokenAt = {
+              stepIndex: i,
+              reason: `Semantic target ${JSON.stringify(step.target)} for step #${i + 1} (${step.op}) not found in updated DOM state`,
+            };
+            break;
+          }
         }
 
         // Invariant 2: Unexpected modal interruption guard
@@ -84,7 +98,7 @@ export class GuardedBatchRunner {
             };
             break;
           }
-          if (binding.node.states.disabled && step.op !== 'hover') {
+          if (binding.node.states.disabled && step.op !== 'hover' && !(step.readyTimeoutMs && step.readyTimeoutMs > 0)) {
             circuitBrokenAt = {
               stepIndex: i,
               reason: `Target ref ${step.ref} for step #${i + 1} (${step.op}) is disabled`,

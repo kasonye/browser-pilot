@@ -11,6 +11,7 @@ import type {
   TelemetryDelta,
   WebSocketFrameEntry,
 } from '../protocol/ipc.js';
+import { BP_VERSION } from '../protocol/version.js';
 
 const DEFAULT_SUCCESS_CODES = new Set<string | number>([
   0,
@@ -63,7 +64,7 @@ function redactJsonValueRecursive(val: unknown, depth = 0): unknown {
 
 /**
  * Redacts sensitive fields (passwords, tokens, API keys, secrets) from JSON and URL-encoded
- * request bodies before storing or returning them in telemetry / HTML reports.
+ * request/response bodies before storing or returning them in telemetry / HAR / HTML reports.
  */
 export function redactSensitiveBody(body?: string): string | undefined {
   if (!body) return body;
@@ -86,7 +87,13 @@ export function redactSensitiveBody(body?: string): string | undefined {
     const redactedParts = parts.map((part) => {
       const eq = part.indexOf('=');
       if (eq <= 0) return part;
-      const key = decodeURIComponent(part.slice(0, eq).replace(/\+/g, ' '));
+      const rawKey = part.slice(0, eq).replace(/\+/g, ' ');
+      let key = rawKey;
+      try {
+        key = decodeURIComponent(rawKey);
+      } catch {
+        // Malformed percent encoding (e.g. "100%foo=bar") must never throw!
+      }
       if (SENSITIVE_BODY_KEY_REGEX.test(key)) {
         mutated = true;
         return `${part.slice(0, eq)}=***`;
@@ -160,7 +167,7 @@ interface SequencedDownload {
  * Full-Stack QA Telemetry Engine:
  * Passively intercepts Network (XHR/Fetch/Document), JSON Soft-Errors (HTTP 200 + error payload
  * & GraphQL errors[]), Console Logs/Errors, Uncaught Exceptions, WebSocket frames, JS Dialogs,
- * and File Downloads — using monotonic sequence checkpoints immune to ring-buffer eviction.
+ * File Downloads, and HAR 1.2 export — using monotonic sequence checkpoints immune to ring-buffer eviction.
  */
 export class TelemetryMonitor {
   private readonly requests = new Map<string, NetworkRecord>();
@@ -173,6 +180,7 @@ export class TelemetryMonitor {
   private readonly pendingBodyInspections = new Set<Promise<void>>();
   private readonly boundSessions = new WeakSet<CdpSession>();
   private softErrorConfig: Required<SoftErrorRuleConfig>;
+  private readonly ignoreMatchers: Array<(text: string) => boolean>;
   private dialogPolicy?: DialogPolicy;
   public lastDialogText?: string;
 
@@ -191,7 +199,7 @@ export class TelemetryMonitor {
     return this.dialogPolicy;
   }
 
-  constructor(softErrorRules?: SoftErrorRuleConfig) {
+  constructor(softErrorRules?: SoftErrorRuleConfig, ignorePatterns?: string[]) {
     this.softErrorConfig = {
       enabled: softErrorRules?.enabled ?? true,
       codeFields: softErrorRules?.codeFields ?? ['code', 'errCode', 'errorCode', 'retCode'],
@@ -199,6 +207,12 @@ export class TelemetryMonitor {
       successFlagFields: softErrorRules?.successFlagFields ?? ['success', 'ok'],
       messageFields: softErrorRules?.messageFields ?? ['message', 'msg', 'error', 'errMsg', 'detail'],
     };
+    this.ignoreMatchers = (ignorePatterns ?? []).filter(Boolean).map(compilePatternMatcher);
+  }
+
+  private isIgnored(textOrUrl: string): boolean {
+    if (this.ignoreMatchers.length === 0) return false;
+    return this.ignoreMatchers.some((fn) => fn(textOrUrl));
   }
 
   private pushConsoleLog(entry: Omit<ConsoleLogEntry, 'seq'>): void {
@@ -209,6 +223,9 @@ export class TelemetryMonitor {
   }
 
   private pushConsoleAnomaly(anomaly: ConsoleAnomaly): void {
+    if (anomaly.level !== 'dialog' && (this.isIgnored(anomaly.text) || (anomaly.url && this.isIgnored(anomaly.url)))) {
+      return;
+    }
     this.consoleAnomalies.push({ seq: this.nextConsoleSeq++, ...anomaly });
     if (this.consoleAnomalies.length > 300) {
       this.consoleAnomalies.shift();
@@ -314,7 +331,10 @@ export class TelemetryMonitor {
       this.orderedReqEntries.push({ seq: this.nextReqSeq++, reqId });
       if (this.orderedReqEntries.length > 500) {
         const oldest = this.orderedReqEntries.shift();
-        if (oldest) this.requests.delete(oldest.reqId);
+        if (oldest) {
+          this.requests.delete(oldest.reqId);
+          this.redirectCounts.delete(oldest.reqId);
+        }
       }
     });
 
@@ -324,6 +344,9 @@ export class TelemetryMonitor {
       rec.status = params.response?.status;
       const mime = String(params.response?.mimeType ?? '');
       rec.mimeType = mime;
+      if (params.response?.headers && typeof params.response.headers === 'object') {
+        rec.responseHeaders = redactHeaders(params.response.headers as Record<string, string>);
+      }
       if (mime.includes('text/event-stream')) {
         rec.isStreaming = true;
       }
@@ -356,6 +379,7 @@ export class TelemetryMonitor {
       rec.durationMs = rec.endTime - rec.startTime;
       if (params.canceled && rec.isStreaming) return;
       if (params.errorText === 'net::ERR_ABORTED' && rec.isStreaming) return;
+      if (this.isIgnored(rec.url)) return;
 
       rec.failedText = params.errorText ?? 'Network Failure';
       rec.anomaly = {
@@ -604,10 +628,15 @@ export class TelemetryMonitor {
       bodyText = res.base64Encoded
         ? Buffer.from(res.body, 'base64').toString('utf8')
         : res.body;
-      rec.responseBody = bodyText.slice(0, 4000);
+      const safeBody = redactSensitiveBody(bodyText) ?? bodyText;
+      rec.responseBody = safeBody.slice(0, 4000);
     } catch {
       // body may be empty or evicted
     }
+
+    if (this.isIgnored(rec.url)) return;
+
+    const redactedPreview = (rec.responseBody ?? redactSensitiveBody(bodyText) ?? bodyText).slice(0, 350);
 
     if (status >= 400) {
       if (status === 404 && rec.url.endsWith('/favicon.ico')) return;
@@ -620,7 +649,7 @@ export class TelemetryMonitor {
         kind: 'http_error',
         summary: `${rec.method} ${this.shortUrl(rec.url)} -> HTTP ${status}`,
         requestBodyPreview: rec.requestBody?.slice(0, 300),
-        responseBodyPreview: bodyText.slice(0, 350),
+        responseBodyPreview: redactedPreview,
       };
       return;
     }
@@ -638,7 +667,7 @@ export class TelemetryMonitor {
           soft.message ? `: "${soft.message}"` : ''
         })`,
         requestBodyPreview: rec.requestBody?.slice(0, 300),
-        responseBodyPreview: bodyText.slice(0, 350),
+        responseBodyPreview: redactedPreview,
       };
     }
   }
@@ -773,6 +802,66 @@ export class TelemetryMonitor {
       : this.wsFrames;
     const limit = options?.last ?? 50;
     return filtered.slice(-limit);
+  }
+
+  /**
+   * Exports all captured (already redacted) network records into a standard HAR 1.2 archive file.
+   */
+  exportHar(outPath: string): { path: string; entryCount: number } {
+    const absPath = path.resolve(outPath);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    const entries = this.orderedReqEntries
+      .map((e) => this.requests.get(e.reqId))
+      .filter((r): r is NetworkRecord => Boolean(r))
+      .map((r) => {
+        const reqHeaders = Object.entries(r.requestHeaders ?? {}).map(([name, value]) => ({ name, value }));
+        const respHeaders = Object.entries(r.responseHeaders ?? {}).map(([name, value]) => ({ name, value }));
+        const bodyLen = r.responseBody ? Buffer.byteLength(r.responseBody, 'utf8') : 0;
+        return {
+          startedDateTime: new Date(r.startTime).toISOString(),
+          time: r.durationMs ?? 0,
+          request: {
+            method: r.method,
+            url: r.url,
+            httpVersion: 'HTTP/1.1',
+            cookies: [],
+            headers: reqHeaders,
+            queryString: [],
+            headersSize: -1,
+            bodySize: r.requestBody ? Buffer.byteLength(r.requestBody, 'utf8') : 0,
+            ...(r.requestBody ? { postData: { mimeType: 'application/json', text: r.requestBody } } : {}),
+          },
+          response: {
+            status: r.status ?? 0,
+            statusText: r.failedText ?? '',
+            httpVersion: 'HTTP/1.1',
+            cookies: [],
+            headers: respHeaders,
+            content: {
+              size: bodyLen,
+              mimeType: r.mimeType ?? 'application/octet-stream',
+              ...(r.responseBody ? { text: r.responseBody } : {}),
+            },
+            redirectURL: '',
+            headersSize: -1,
+            bodySize: bodyLen,
+          },
+          cache: {},
+          timings: { send: 0, wait: r.durationMs ?? 0, receive: 0 },
+          _resourceType: r.resourceType,
+          ...(r.anomaly ? { _bpAnomaly: r.anomaly } : {}),
+        };
+      });
+
+    const har = {
+      log: {
+        version: '1.2',
+        creator: { name: 'browser-pilot', version: BP_VERSION },
+        entries,
+      },
+    };
+    fs.writeFileSync(absPath, JSON.stringify(har, null, 2), 'utf8');
+    return { path: absPath, entryCount: entries.length };
   }
 
   getAllAnomalies(): { network: NetworkAnomaly[]; console: ConsoleAnomaly[] } {

@@ -15,6 +15,8 @@ export type InteractiveSource =
   | 'aria'
   | 'react'
   | 'vue'
+  | 'angular'
+  | 'svelte'
   | 'listener'
   | 'cursor'
   | 'editable';
@@ -45,6 +47,7 @@ export interface ScrollMetrics {
 export interface SemanticNode {
   ref: string;
   frameId: string;
+  framePath?: string[];
   cdpSessionId?: string;
   backendNodeId: number;
   tag: string;
@@ -57,6 +60,7 @@ export interface SemanticNode {
   value?: string;
   placeholder?: string;
   description?: string;
+  errorMessage?: string;
   interactive: boolean;
   interactiveSource?: InteractiveSource;
   triggers?: ActionTrigger[];
@@ -92,8 +96,13 @@ export interface SnapshotOptions {
   scrollToFind?: string;
   scrollMaxSteps?: number;
   somPath?: string;
+  screenshotPath?: string;
+  fullPage?: boolean;
+  screenshotRef?: string;
   inlineImage?: boolean;
   includeNonInteractiveText?: boolean;
+  interactiveOnly?: boolean;
+  viewportOnly?: boolean;
   maxNodes?: number;
   noFold?: boolean;
   lightweight?: boolean;
@@ -103,7 +112,11 @@ export type UiAnomalyKind =
   | 'dirty_template_text'
   | 'broken_image'
   | 'horizontal_overflow'
-  | 'button_overlap';
+  | 'button_overlap'
+  | 'duplicate_id'
+  | 'truncated_label'
+  | 'missing_alt'
+  | 'unlabeled_control';
 
 export interface UiAnomaly {
   kind: UiAnomalyKind;
@@ -116,6 +129,9 @@ export interface PerfMetrics {
   cls: number;
   longTaskCount: number;
   maxLongTaskMs: number;
+  lcpMs?: number;
+  inpMs?: number;
+  ttfbMs?: number;
 }
 
 export interface SnapshotResult {
@@ -135,5 +151,6 @@ export interface SnapshotResult {
   perfMetrics?: PerfMetrics;
   delta?: SnapshotDelta;
   somImagePath?: string;
+  screenshotPath?: string;
   formatted: string;
 }

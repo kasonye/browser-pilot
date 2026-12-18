@@ -12,18 +12,27 @@ export function getBrowserPilotHome(): string {
   return process.env.BP_HOME ? path.resolve(process.env.BP_HOME) : path.join(os.homedir(), '.browser-pilot');
 }
 
-export function removeDirBestEffort(dirPath: string): void {
-  for (let attempt = 0; attempt < 4; attempt++) {
+/**
+ * Non-blocking best-effort recursive directory removal (yields to event loop between retries
+ * so Windows file handle lock releases during browser shutdown never stall other daemon sessions).
+ */
+export async function removeDirBestEffortAsync(dirPath: string): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt++) {
     try {
       fs.rmSync(dirPath, { recursive: true, force: true });
       return;
     } catch {
-      // On Windows, browser child processes may hold file handles briefly after exit
-      const until = Date.now() + 80 * (attempt + 1);
-      while (Date.now() < until) {
-        // brief synchronous wait only during teardown
-      }
+      await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
     }
+  }
+}
+
+/** @deprecated Prefer removeDirBestEffortAsync to avoid blocking the event loop */
+export function removeDirBestEffort(dirPath: string): void {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    void removeDirBestEffortAsync(dirPath);
   }
 }
 
@@ -35,6 +44,42 @@ export interface LaunchedBrowser {
   downloadDir?: string;
   ephemeralRoot?: string;
   close: () => Promise<void>;
+}
+
+function findPlaywrightChromiumPaths(): string[] {
+  const pwPaths: string[] = [];
+  const platform = process.platform;
+  const pwDir =
+    platform === 'win32'
+      ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local'), 'ms-playwright')
+      : platform === 'darwin'
+        ? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright')
+        : path.join(os.homedir(), '.cache', 'ms-playwright');
+
+  if (!fs.existsSync(pwDir)) return pwPaths;
+
+  try {
+    const entries = fs
+      .readdirSync(pwDir)
+      .filter((d) => d.startsWith('chromium-'))
+      .sort()
+      .reverse();
+    for (const entry of entries) {
+      if (platform === 'win32') {
+        pwPaths.push(path.join(pwDir, entry, 'chrome-win64', 'chrome.exe'));
+        pwPaths.push(path.join(pwDir, entry, 'chrome-win', 'chrome.exe'));
+      } else if (platform === 'darwin') {
+        pwPaths.push(path.join(pwDir, entry, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'));
+        pwPaths.push(path.join(pwDir, entry, 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'));
+      } else {
+        pwPaths.push(path.join(pwDir, entry, 'chrome-linux', 'chrome'));
+        pwPaths.push(path.join(pwDir, entry, 'chrome-linux64', 'chrome'));
+      }
+    }
+  } catch {
+    // ignore unreadable cache directory
+  }
+  return pwPaths;
 }
 
 /**
@@ -51,6 +96,7 @@ export function discoverBrowserBinary(
 
   const platform = process.platform;
   const candidates: string[] = [];
+  const pwPaths = findPlaywrightChromiumPaths();
 
   if (platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
@@ -67,46 +113,42 @@ export function discoverBrowserBinary(
       path.join(progFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
       path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
     ];
-
-    // Playwright cached chromium fallback
-    const pwPaths: string[] = [];
-    const pwDir = path.join(localAppData, 'ms-playwright');
-    if (fs.existsSync(pwDir)) {
-      const entries = fs
-        .readdirSync(pwDir)
-        .filter((d) => d.startsWith('chromium-'))
-        .sort()
-        .reverse();
-      for (const entry of entries) {
-        pwPaths.push(path.join(pwDir, entry, 'chrome-win64', 'chrome.exe'));
-        pwPaths.push(path.join(pwDir, entry, 'chrome-win', 'chrome.exe'));
-      }
-    }
+    const bravePaths = [
+      path.join(progFiles, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+      path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+    ];
 
     if (preferredChannel === 'msedge') {
-      candidates.push(...edgePaths, ...chromePaths, ...pwPaths);
+      candidates.push(...edgePaths, ...chromePaths, ...pwPaths, ...bravePaths);
     } else if (preferredChannel === 'chromium') {
-      candidates.push(...pwPaths, ...chromePaths, ...edgePaths);
+      candidates.push(...pwPaths, ...chromePaths, ...edgePaths, ...bravePaths);
     } else {
-      candidates.push(...chromePaths, ...edgePaths, ...pwPaths);
+      candidates.push(...chromePaths, ...edgePaths, ...pwPaths, ...bravePaths);
     }
   } else if (platform === 'darwin') {
     const macChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
     const macEdge = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
     const macChromium = '/Applications/Chromium.app/Contents/MacOS/Chromium';
+    const macBrave = '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser';
     if (preferredChannel === 'msedge') {
-      candidates.push(macEdge, macChrome, macChromium);
+      candidates.push(macEdge, macChrome, macChromium, ...pwPaths, macBrave);
+    } else if (preferredChannel === 'chromium') {
+      candidates.push(...pwPaths, macChromium, macChrome, macEdge, macBrave);
     } else {
-      candidates.push(macChrome, macEdge, macChromium);
+      candidates.push(macChrome, macEdge, macChromium, ...pwPaths, macBrave);
     }
   } else {
-    candidates.push(
-      '/usr/bin/google-chrome',
-      '/usr/bin/google-chrome-stable',
-      '/usr/bin/chromium',
-      '/usr/bin/chromium-browser',
-      '/usr/bin/microsoft-edge'
-    );
+    const linuxChrome = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'];
+    const linuxChromium = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'];
+    const linuxEdge = ['/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable'];
+    const linuxBrave = ['/usr/bin/brave-browser'];
+    if (preferredChannel === 'msedge') {
+      candidates.push(...linuxEdge, ...linuxChrome, ...linuxChromium, ...pwPaths, ...linuxBrave);
+    } else if (preferredChannel === 'chromium') {
+      candidates.push(...pwPaths, ...linuxChromium, ...linuxChrome, ...linuxEdge, ...linuxBrave);
+    } else {
+      candidates.push(...linuxChrome, ...linuxChromium, ...linuxEdge, ...pwPaths, ...linuxBrave);
+    }
   }
 
   for (const candidate of candidates) {
@@ -229,6 +271,9 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
   } catch (err) {
     child.kill();
     await mux.close();
+    if (ephemeralRoot) {
+      await removeDirBestEffortAsync(ephemeralRoot);
+    }
     throw new BpError(
       'BROWSER_LAUNCH_FAILED',
       `Browser process launched but failed CDP pipe handshake. Logs: ${stderrChunks.join('').slice(0, 500)}`,
@@ -259,7 +304,7 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
           }),
           new Promise<void>((res) => setTimeout(res, 600)),
         ]);
-        removeDirBestEffort(ephemeralRoot);
+        await removeDirBestEffortAsync(ephemeralRoot);
       }
     }
   };

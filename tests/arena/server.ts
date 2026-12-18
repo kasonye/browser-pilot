@@ -211,6 +211,43 @@ const ARENA_HTML = `<!DOCTYPE html>
         <div style="padding:4px;">Bottom anchor</div>
       </div>
     </section>
+
+    <!-- 14. v1.0 Production Readiness Lab (Multi-root Shadow Mutation, ProseMirror, Icon Buttons, Form Errors, Password, Transient Ready, Dynamic Batch, Response Patch, Card Folding & Cross-Origin OOP-Iframe) -->
+    <section class="panel">
+      <h2>14. v1.0 Production Readiness Lab</h2>
+      <div id="shadow-local-counter-host"></div>
+      <div style="margin-top:6px;">
+        <div id="pm-editor" class="ProseMirror" contenteditable="true" role="textbox" aria-label="ProseMirror Notes" style="border:1px solid #94a3b8;padding:4px 8px;min-height:28px;">Old draft</div>
+        <span id="pm-status">pm:idle</span>
+      </div>
+      <div style="margin-top:6px;">
+        <button id="svg-archive-btn" class="btn"><svg width="16" height="16" viewBox="0 0 16 16"><title>Archive Order</title><rect x="2" y="2" width="12" height="12" fill="#334155"/></svg></button>
+        <button id="icon-trash-btn" class="btn"><i class="lucide-trash-2"></i></button>
+        <span id="icon-status">icon:idle</span>
+      </div>
+      <div style="margin-top:6px;">
+        <input id="invalid-email-input" type="email" aria-label="Corporate Email" aria-invalid="true" aria-describedby="invalid-email-err" value="bad-email" style="width:140px;" />
+        <span id="invalid-email-err" style="color:#dc2626;font-size:12px;">Invalid corporate email</span>
+        <input id="vault-password-input" type="password" aria-label="Vault Password" style="width:110px;margin-left:6px;" />
+      </div>
+      <div style="margin-top:6px;">
+        <button id="arm-transient-btn" class="btn">Arm Transient Button</button>
+        <button id="transient-ready-btn" class="btn">Transient Target</button>
+        <span id="transient-status">transient:idle</span>
+      </div>
+      <div style="margin-top:6px;">
+        <button id="open-dyn-modal-btn" class="btn">Open Dynamic Confirm</button>
+        <button id="fetch-profile-btn" class="btn">Fetch Profile</button>
+        <button id="render-cards-btn" class="btn">Render 12 Cards</button>
+        <span id="v1-misc-status">misc:idle</span>
+      </div>
+      <div id="dyn-modal-host"></div>
+      <div id="card-list-host" role="list"></div>
+      <div style="margin-top:6px;">
+        <iframe id="oop-cross-origin-frame" src="__OOP_FRAME_URL__" style="width:48%;height:46px;border:1px solid #0284c7;"></iframe>
+        <iframe id="same-site-xo-frame" src="__SAME_SITE_XO_URL__" style="width:48%;height:46px;border:1px solid #7c3aed;"></iframe>
+      </div>
+    </section>
   </div>
 
   <!-- Modal Overlay -->
@@ -654,25 +691,159 @@ const ARENA_HTML = `<!DOCTYPE html>
     // 23. v0.8 Pre-scrolled container to test upward wrap-around scrollToFind
     const wrapBox = document.getElementById('wrap-scroll-box');
     wrapBox.scrollTop = wrapBox.scrollHeight;
+
+    // 24. v1.0 Closed Shadow DOM local-only counter (zero light DOM mutations — tests multi-root MutationObserver preventing double-click!)
+    const localShadowHost = document.getElementById('shadow-local-counter-host');
+    const localShadowRoot = localShadowHost.attachShadow({ mode: 'closed' });
+    localShadowRoot.innerHTML =
+      '<button id="shadow-once-btn" style="padding:4px 10px;cursor:pointer;">Increment Shadow Once</button>' +
+      '<span id="shadow-once-val" style="margin-left:8px;">SHADOW_COUNT:0</span>';
+    let shadowCount = 0;
+    localShadowRoot.getElementById('shadow-once-btn').addEventListener('click', () => {
+      shadowCount++;
+      localShadowRoot.getElementById('shadow-once-val').textContent = 'SHADOW_COUNT:' + shadowCount;
+    });
+
+    // 25. v1.0 ProseMirror-like structured contenteditable (requires real Input.insertText, tracks inputType!)
+    const pmEl = document.getElementById('pm-editor');
+    pmEl.addEventListener('input', (e) => {
+      if (e.isTrusted) {
+        document.getElementById('pm-status').textContent = 'PM_TYPED:' + pmEl.innerText.trim();
+      }
+    });
+
+    // 26. v1.0 Nameless SVG & Icon buttons
+    document.getElementById('svg-archive-btn').addEventListener('click', () => {
+      document.getElementById('icon-status').textContent = 'ARCHIVED_BY_SVG_TITLE';
+    });
+    document.getElementById('icon-trash-btn').addEventListener('click', () => {
+      document.getElementById('icon-status').textContent = 'TRASHED_BY_ICON_CLASS';
+    });
+
+    // 27. v1.0 Transiently disabled button (re-enables after 140ms)
+    document.getElementById('arm-transient-btn').addEventListener('click', () => {
+      const tb = document.getElementById('transient-ready-btn');
+      tb.disabled = true;
+      document.getElementById('transient-status').textContent = 'transient:armed';
+      setTimeout(() => { tb.disabled = false; }, 140);
+    });
+    document.getElementById('transient-ready-btn').addEventListener('click', () => {
+      document.getElementById('transient-status').textContent = 'TRANSIENT_CLICKED_OK';
+    });
+
+    // 28. v1.0 Dynamic confirm modal for mid-batch semantic target query
+    document.getElementById('open-dyn-modal-btn').addEventListener('click', () => {
+      document.getElementById('dyn-modal-host').innerHTML =
+        '<div role="dialog" aria-label="Dynamic Confirm Modal" style="position:fixed;right:20px;top:20px;background:#fff;border:2px solid #2563eb;padding:12px;z-index:2500;">' +
+        '<button id="dyn-confirm-ok" class="btn">Confirm Dynamic Action</button></div>';
+      document.getElementById('dyn-confirm-ok').addEventListener('click', () => {
+        document.getElementById('dyn-modal-host').innerHTML = '';
+        document.getElementById('v1-misc-status').textContent = 'DYN_BATCH_CONFIRMED';
+      });
+    });
+
+    // 29. v1.0 Response-stage JSON patching target (/api/profile)
+    document.getElementById('fetch-profile-btn').addEventListener('click', async () => {
+      const r = await fetch('/api/profile');
+      const d = await r.json();
+      document.getElementById('v1-misc-status').textContent = 'PROFILE:' + d.user + ':' + d.role;
+    });
+
+    // 30. v1.0 12-item card list for generic listitem folding
+    document.getElementById('render-cards-btn').addEventListener('click', () => {
+      let html = '';
+      for (let i = 1; i <= 12; i++) {
+        html += '<div role="listitem" style="padding:2px;">Card Feed Entry #' + i + '</div>';
+      }
+      document.getElementById('card-list-host').innerHTML = html;
+    });
   </script>
 </body>
 </html>`;
 
 export interface ArenaServer {
   url: string;
+  oopUrl: string;
   port: number;
+  oopPort: number;
   close: () => Promise<void>;
 }
 
+const OOP_FRAME_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Cross-Origin OOP Frame</title></head>
+<body style="margin:4px;font-family:system-ui,sans-serif;">
+  <button id="oop-once-btn" style="padding:4px 10px;cursor:pointer;">OOP Cross-Origin Action</button>
+  <span id="oop-count-out" style="margin-left:8px;">OOP_COUNT:0</span>
+  <script>
+    let oopCount = 0;
+    document.getElementById('oop-once-btn').addEventListener('click', () => {
+      oopCount++;
+      document.getElementById('oop-count-out').textContent = 'OOP_COUNT:' + oopCount;
+    });
+  </script>
+</body>
+</html>`;
+
+const SAME_SITE_XO_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Same-Site Cross-Origin Frame</title></head>
+<body style="margin:4px;font-family:system-ui,sans-serif;">
+  <button id="same-site-xo-btn" style="padding:4px 10px;cursor:pointer;">Same-Site XO Action</button>
+  <span id="same-site-xo-out" style="margin-left:8px;">SAME_SITE_XO:0</span>
+  <script>
+    let xoCount = 0;
+    document.getElementById('same-site-xo-btn').addEventListener('click', () => {
+      xoCount++;
+      document.getElementById('same-site-xo-out').textContent = 'SAME_SITE_XO:' + xoCount;
+    });
+  </script>
+</body>
+</html>`;
+
 export async function startArenaServer(): Promise<ArenaServer> {
   const sseClients = new Set<http.ServerResponse>();
+
+  // Secondary HTTP server on dual-stack ephemeral port:
+  // - http://localhost:<oopPort>/oop-frame -> true Cross-Site Out-Of-Process Iframe (separate Chromium renderer process)
+  // - http://127.0.0.1:<oopPort>/same-site-frame -> Same-Site Cross-Origin Iframe (same renderer process, blocked by SOP!)
+  const oopServer = http.createServer((req, res) => {
+    if ((req.url ?? '/').startsWith('/oop-frame')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(OOP_FRAME_HTML);
+      return;
+    }
+    if ((req.url ?? '/').startsWith('/same-site-frame')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(SAME_SITE_XO_HTML);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  await new Promise<void>((resolve) => {
+    oopServer.listen(0, () => resolve());
+  });
+  const oopAddr = oopServer.address() as { port: number };
+  const oopUrl = `http://localhost:${oopAddr.port}/oop-frame`;
+  const sameSiteXoUrl = `http://127.0.0.1:${oopAddr.port}/same-site-frame`;
+  const renderedArenaHtml = ARENA_HTML.replace('__OOP_FRAME_URL__', oopUrl).replace(
+    '__SAME_SITE_XO_URL__',
+    sameSiteXoUrl
+  );
 
   const server = http.createServer((req, res) => {
     const u = req.url ?? '/';
 
     if (u === '/' || u.startsWith('/?')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(ARENA_HTML);
+      res.end(renderedArenaHtml);
+      return;
+    }
+
+    if (u === '/api/profile') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ user: 'alice', role: 'viewer' }));
       return;
     }
 
@@ -749,12 +920,17 @@ export async function startArenaServer(): Promise<ArenaServer> {
   const addr = server.address() as { port: number };
   return {
     port: addr.port,
+    oopPort: oopAddr.port,
     url: `http://127.0.0.1:${addr.port}`,
+    oopUrl,
     close: async () => {
       clearInterval(interval);
       for (const c of sseClients) c.end();
       sseClients.clear();
-      await new Promise<void>((r) => server.close(() => r()));
+      await Promise.all([
+        new Promise<void>((r) => server.close(() => r())),
+        new Promise<void>((r) => oopServer.close(() => r())),
+      ]);
     },
   };
 }

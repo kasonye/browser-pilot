@@ -30,22 +30,36 @@ export const DEFAULT_EXT_RELAY_PORT = Number(process.env.BP_EXT_PORT ?? 19222);
 
 /**
  * Persistent Sub-2ms Named Pipe / Unix Domain Socket Daemon Server
- * + Localhost WebSocket Relay for the Chrome MV3 Extension Bridge.
+ * + Hardened Localhost WebSocket Relay for the Chrome MV3 Extension Bridge.
  */
 export class DaemonServer {
   private readonly sessions = new Map<string, BrowserSession>();
   private readonly sessionLocks = new Map<string, Promise<unknown>>();
+  private lastActiveSessionId?: string;
   private ipcServer?: net.Server;
   private extRelayServer?: WebSocketServer;
   private idleTimer?: NodeJS.Timeout;
   private readonly endpoint: string;
   private readonly idleTimeoutMs: number;
+  private readonly configuredExtRelayPort: number;
+  private boundExtRelayPort: number;
   private hasActiveExtClient = false;
-  private readonly extRelayToken = crypto.randomBytes(24).toString('hex');
+  private activeExtOrigin?: string;
+  private readonly extRelayToken = process.env.BP_EXT_TOKEN || crypto.randomBytes(24).toString('hex');
 
-  constructor(endpoint = getDefaultDaemonEndpoint(), idleTimeoutMs = 45 * 60 * 1000) {
+  constructor(
+    endpoint = getDefaultDaemonEndpoint(),
+    idleTimeoutMs = 45 * 60 * 1000,
+    extRelayPort = DEFAULT_EXT_RELAY_PORT
+  ) {
     this.endpoint = endpoint;
     this.idleTimeoutMs = idleTimeoutMs;
+    this.configuredExtRelayPort = extRelayPort;
+    this.boundExtRelayPort = extRelayPort;
+  }
+
+  getExtRelayPort(): number {
+    return this.boundExtRelayPort;
   }
 
   async start(): Promise<string> {
@@ -71,34 +85,62 @@ export class DaemonServer {
       });
     });
 
-    this.startExtensionRelay();
+    await this.startExtensionRelay();
     this.resetIdleTimer();
     return this.endpoint;
   }
 
-  private startExtensionRelay(): void {
+  private async startExtensionRelay(): Promise<void> {
+    if (this.configuredExtRelayPort < 0) return;
     try {
-      const wss = new WebSocketServer({ host: '127.0.0.1', port: DEFAULT_EXT_RELAY_PORT });
+      const wss = new WebSocketServer({ host: '127.0.0.1', port: this.configuredExtRelayPort });
       let extensionSocket: import('ws').WebSocket | undefined;
       const cdpClients = new Set<import('ws').WebSocket>();
 
       wss.on('connection', (ws, req) => {
-        // Guard against Cross-Site WebSocket Hijacking (CSWSH) from arbitrary web tabs!
-        // Only allow browser extensions (chrome-extension://, moz-extension://) or local non-browser clients (no Origin).
         const origin = req.headers.origin;
-        if (
-          origin &&
-          !origin.startsWith('chrome-extension://') &&
-          !origin.startsWith('moz-extension://')
-        ) {
+        const isBrowserExtensionOrigin = Boolean(
+          origin && (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://'))
+        );
+
+        // Guard against Cross-Site WebSocket Hijacking (CSWSH) from arbitrary web tabs!
+        if (origin && !isBrowserExtensionOrigin) {
           ws.close(1008, 'Forbidden origin');
           return;
         }
 
         const urlPath = req.url ?? '/';
+        const parsedUrl = new URL(urlPath, 'http://127.0.0.1');
+        const token = parsedUrl.searchParams.get('token') ?? String(req.headers['x-bp-token'] ?? '');
+        const hasValidToken = Boolean(token && token === this.extRelayToken);
+
         if (urlPath.startsWith('/extension')) {
+          // Require either a genuine browser extension Origin OR the daemon secret token.
+          // Prevents unauthenticated local processes (no Origin) from hijacking extensionSocket!
+          if (!isBrowserExtensionOrigin && !hasValidToken) {
+            ws.close(1008, 'Unauthorized extension relay client');
+            return;
+          }
+          // If an explicit BP_EXT_TOKEN was configured, also require token match even from extensions
+          if (process.env.BP_EXT_TOKEN && !hasValidToken) {
+            ws.close(1008, 'Extension relay token mismatch');
+            return;
+          }
+          // Refuse to silently hijack an already-connected extension from a different origin
+          if (
+            extensionSocket &&
+            extensionSocket.readyState === extensionSocket.OPEN &&
+            this.activeExtOrigin &&
+            origin &&
+            this.activeExtOrigin !== origin
+          ) {
+            ws.close(1008, 'Extension relay slot already owned by another extension');
+            return;
+          }
+
           extensionSocket = ws;
           this.hasActiveExtClient = true;
+          this.activeExtOrigin = origin;
           ws.on('message', (data) => {
             const text = typeof data === 'string' ? data : data.toString('utf8');
             if (text === '{"type":"bp-ping"}') {
@@ -113,13 +155,12 @@ export class DaemonServer {
             if (extensionSocket === ws) {
               extensionSocket = undefined;
               this.hasActiveExtClient = false;
+              this.activeExtOrigin = undefined;
             }
           });
         } else if (urlPath.startsWith('/cdp')) {
           // Authenticate /cdp clients with per-daemon secret token so arbitrary local processes cannot hijack the user's bridged browser!
-          const parsedUrl = new URL(urlPath, 'http://127.0.0.1');
-          const token = parsedUrl.searchParams.get('token') ?? String(req.headers['x-bp-token'] ?? '');
-          if (token !== this.extRelayToken) {
+          if (!hasValidToken) {
             ws.close(1008, 'Unauthorized relay token');
             return;
           }
@@ -131,11 +172,26 @@ export class DaemonServer {
             }
           });
           ws.on('close', () => cdpClients.delete(ws));
+        } else {
+          ws.close(1008, 'Unknown relay endpoint');
         }
       });
 
+      await new Promise<void>((resolve) => {
+        wss.once('listening', () => {
+          const addr = wss.address();
+          if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+            this.boundExtRelayPort = addr.port;
+          }
+          resolve();
+        });
+        wss.once('error', () => {
+          // Ignore port conflict if secondary daemon instance runs under custom pipe
+          resolve();
+        });
+      });
       wss.on('error', () => {
-        // Ignore port conflict if secondary daemon instance runs under custom pipe
+        // Keep swallowing runtime socket errors cleanly
       });
       this.extRelayServer = wss;
     } catch {
@@ -233,13 +289,29 @@ export class DaemonServer {
     }
   }
 
-  private requireSession(sessionId = 'default'): BrowserSession {
-    const s = this.sessions.get(sessionId);
+  private resolveTargetSessionId(requestedSid?: string): string {
+    if (requestedSid && requestedSid !== '__auto__') {
+      return requestedSid;
+    }
+    if (this.sessions.has('default')) return 'default';
+    if (this.lastActiveSessionId && this.sessions.has(this.lastActiveSessionId)) {
+      return this.lastActiveSessionId;
+    }
+    if (this.sessions.size === 1) {
+      return this.sessions.keys().next().value!;
+    }
+    return 'default';
+  }
+
+  private requireSession(sessionId?: string): BrowserSession {
+    const resolved = this.resolveTargetSessionId(sessionId);
+    const s = this.sessions.get(resolved);
     if (!s) {
-      throw new BpError('SESSION_NOT_FOUND', `Browser session "${sessionId}" is not open.`, {
+      throw new BpError('SESSION_NOT_FOUND', `Browser session "${resolved}" is not open.`, {
         suggestion: `Run "bp open <url>" or "bp attach --chrome" first.`,
       });
     }
+    this.lastActiveSessionId = resolved;
     return s;
   }
 
@@ -257,16 +329,19 @@ export class DaemonServer {
 
   private registerSession(targetId: string, session: BrowserSession): void {
     this.sessions.set(targetId, session);
+    this.lastActiveSessionId = targetId;
     // Automatically purge zombie sessions if the browser window is closed manually or crashes
     session.mux.once('close', () => {
       if (this.sessions.get(targetId) === session) {
         this.sessions.delete(targetId);
+        if (this.lastActiveSessionId === targetId) {
+          this.lastActiveSessionId = Array.from(this.sessions.keys()).pop();
+        }
       }
     });
   }
 
   async dispatch(req: DaemonRequest): Promise<unknown> {
-    const sid = req.sessionId ?? 'default';
     const p = (req.params ?? {}) as Record<string, any>;
 
     // Global lock-free daemon control methods
@@ -276,6 +351,8 @@ export class DaemonServer {
         version: BP_VERSION,
         pid: process.pid,
         openSessions: Array.from(this.sessions.keys()),
+        hasExtClient: this.hasActiveExtClient,
+        extRelayPort: this.boundExtRelayPort,
       };
     }
     if (req.method === 'shutdown') {
@@ -293,12 +370,31 @@ export class DaemonServer {
       }));
     }
 
+    // Properly wait for ALL active session locks when closing all sessions!
+    if (req.method === 'session.close' && p.all) {
+      const ids = Array.from(this.sessions.keys());
+      await Promise.all(
+        ids.map((id) =>
+          this.withSessionLock(id, async () => {
+            const s = this.sessions.get(id);
+            if (s) {
+              await s.close().catch(() => {});
+              this.sessions.delete(id);
+            }
+          })
+        )
+      );
+      this.lastActiveSessionId = undefined;
+      return { closed: ids };
+    }
+
+    const explicitSid = req.sessionId && req.sessionId !== '__auto__' ? req.sessionId : undefined;
     const effectiveSid =
       req.method === 'session.open' || req.method === 'session.attach'
-        ? String(p.sessionId ?? sid)
-        : sid;
+        ? String(p.sessionId ?? explicitSid ?? 'default')
+        : this.resolveTargetSessionId(req.sessionId);
 
-    return this.withSessionLock(effectiveSid, () => this.dispatchSessionScoped(req, sid, p));
+    return this.withSessionLock(effectiveSid, () => this.dispatchSessionScoped(req, effectiveSid, p));
   }
 
   private async dispatchSessionScoped(
@@ -312,6 +408,7 @@ export class DaemonServer {
         const targetId = openParams.sessionId!;
         const existing = this.sessions.get(targetId);
         if (existing) {
+          this.lastActiveSessionId = targetId;
           if (openParams.url) {
             const r = await existing.act({ op: 'goto', value: openParams.url, expectEffect: false });
             return { sessionId: targetId, reused: true, snapshot: r.snapshot };
@@ -333,6 +430,8 @@ export class DaemonServer {
           sessionId: p.sessionId ?? sid,
           pace: p.pace,
           softErrorRules: p.softErrorRules,
+          telemetryIgnorePatterns: p.telemetryIgnorePatterns,
+          readyTimeoutMs: p.readyTimeoutMs,
         };
         const targetId = attachParams.sessionId!;
         const existing = this.sessions.get(targetId);
@@ -341,7 +440,7 @@ export class DaemonServer {
           this.sessions.delete(targetId);
         }
         const extRelayUrl = this.hasActiveExtClient
-          ? `ws://127.0.0.1:${DEFAULT_EXT_RELAY_PORT}/cdp?token=${this.extRelayToken}`
+          ? `ws://127.0.0.1:${this.boundExtRelayPort}/cdp?token=${this.extRelayToken}`
           : undefined;
         const attached = await BrowserSession.attach(attachParams, extRelayUrl);
         this.registerSession(targetId, attached);
@@ -350,18 +449,13 @@ export class DaemonServer {
       }
 
       case 'session.close': {
-        if (p.all) {
-          const ids = Array.from(this.sessions.keys());
-          for (const s of this.sessions.values()) {
-            await s.close().catch(() => {});
-          }
-          this.sessions.clear();
-          return { closed: ids };
-        }
         const existing = this.sessions.get(sid);
         if (existing) {
           await existing.close();
           this.sessions.delete(sid);
+          if (this.lastActiveSessionId === sid) {
+            this.lastActiveSessionId = Array.from(this.sessions.keys()).pop();
+          }
           return { closed: [sid] };
         }
         return { closed: [] };
@@ -376,12 +470,24 @@ export class DaemonServer {
       case 'session.newTab':
         return this.requireSession(sid).newTab(p.url);
 
+      case 'session.closeTab':
+        return this.requireSession(sid).closeTab(p.target);
+
       case 'session.saveState':
         return { path: await this.requireSession(sid).saveStorageState(p.filePath ?? 'auth-state.json') };
 
       case 'session.loadState':
         await this.requireSession(sid).loadStorageState(p.filePath ?? 'auth-state.json');
         return { loaded: true };
+
+      case 'session.cookies':
+        return this.requireSession(sid).manageCookies(p);
+
+      case 'session.storage':
+        return this.requireSession(sid).manageStorage(p);
+
+      case 'session.handoff':
+        return this.requireSession(sid).waitForHandoff(p);
 
       case 'session.emulate':
         return this.requireSession(sid).emulate(p);
@@ -392,13 +498,21 @@ export class DaemonServer {
         );
 
       case 'visual.saveBaseline':
-        return this.requireSession(sid).saveBaseline(String(p.name ?? 'default'));
+        return this.requireSession(sid).saveBaseline(String(p.name ?? 'default'), {
+          fullPage: Boolean(p.fullPage),
+          visualRef: p.visualRef ? String(p.visualRef) : undefined,
+        });
 
       case 'visual.diffBaseline':
         return this.requireSession(sid).diffBaseline(
           String(p.name ?? 'default'),
           p.outPath,
-          Array.isArray(p.maskRefs) ? p.maskRefs.map(String) : undefined
+          Array.isArray(p.maskRefs) ? p.maskRefs.map(String) : undefined,
+          {
+            fullPage: Boolean(p.fullPage),
+            visualRef: p.visualRef ? String(p.visualRef) : undefined,
+            ignoreAntialiasing: p.ignoreAntialiasing !== false,
+          }
         );
 
       case 'observe':
@@ -441,6 +555,9 @@ export class DaemonServer {
           urlFilter: p.urlFilter,
         });
 
+      case 'telemetry.exportHar':
+        return this.requireSession(sid).exportHar(String(p.outPath ?? './reports/network.har'));
+
       case 'telemetry.clear':
         this.requireSession(sid).telemetry.clear();
         return { cleared: true };
@@ -462,8 +579,16 @@ export class DaemonServer {
       await s.close().catch(() => {});
     }
     this.sessions.clear();
+    this.lastActiveSessionId = undefined;
 
     if (this.extRelayServer) {
+      for (const client of this.extRelayServer.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
       await new Promise<void>((r) => this.extRelayServer!.close(() => r()));
       this.extRelayServer = undefined;
     }

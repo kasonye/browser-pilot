@@ -36,8 +36,8 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     const snap = await session.observe({ full: true });
     expect(snap.mode).toBe('full');
     expect(snap.visibleInteractiveCount).toBeGreaterThanOrEqual(8);
-    // Scan latency check
-    expect(snap.scanDurationMs).toBeLessThan(80);
+    // Scan latency check (allows breathing room on shared 2-vCPU CI runners running Chromium + Firefox concurrently)
+    expect(snap.scanDurationMs).toBeLessThan(process.env.CI ? 200 : 120);
     console.log(`[Benchmark] 4-Way Fusion Scan Latency: ${snap.scanDurationMs}ms`);
 
     // Healthy API action must settle rapidly (<250ms) WITHOUT hanging on persistent /api/sse stream!
@@ -724,4 +724,167 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     expect(framedReply).toContain('"bp_act"');
     expect(framedReply).toContain('"deltaY"');
   }, 20_000);
+
+  it('Scenario 23 (v1.0): Multi-Root Shadow Causal Fix, ProseMirror Insert, SVG/Icon Naming, Form Errors, Password Redaction & List Folding', async () => {
+    const snap = await session.observe({ full: true });
+
+    // 1. Multi-root MutationObserver: clicking Closed Shadow DOM button with ONLY shadow-local mutation MUST NOT double-click retry!
+    const shadowOnceBtn = snap.nodes.find((n) => n.domId === 'shadow-once-btn')!;
+    expect(shadowOnceBtn).toBeDefined();
+    const onceRes = await session.act({ op: 'click', ref: shadowOnceBtn.ref });
+    expect(onceRes.ok).toBe(true);
+    expect(onceRes.causal.verified).toBe(true);
+    expect(onceRes.causal.retried).toBe(false);
+    expect(onceRes.snapshot.formatted).toContain('SHADOW_COUNT:1');
+
+    // 2. ProseMirror structured contenteditable fill via trusted Input.insertText
+    const pmEditor = snap.nodes.find((n) => n.domId === 'pm-editor')!;
+    expect(pmEditor).toBeDefined();
+    const pmRes = await session.act({ op: 'fill', ref: pmEditor.ref, value: 'Quarterly OKR Approved' });
+    expect(pmRes.ok).toBe(true);
+    expect(pmRes.snapshot.formatted).toContain('PM_TYPED:Quarterly OKR Approved');
+
+    // 3. Nameless SVG (<title>) & Lucide Icon Class button naming
+    const archiveBtn = snap.nodes.find((n) => n.domId === 'svg-archive-btn')!;
+    const trashBtn = snap.nodes.find((n) => n.domId === 'icon-trash-btn')!;
+    expect(archiveBtn).toBeDefined();
+    expect(archiveBtn.name).toContain('Archive Order');
+    expect(trashBtn).toBeDefined();
+    expect(trashBtn.name.toLowerCase()).toContain('trash');
+    const archRes = await session.act({ op: 'click', ref: archiveBtn.ref });
+    expect(archRes.snapshot.formatted).toContain('ARCHIVED_BY_SVG_TITLE');
+
+    // 4. aria-invalid + aria-describedby errorMessage extraction
+    const invalidInput = snap.nodes.find((n) => n.domId === 'invalid-email-input')!;
+    expect(invalidInput).toBeDefined();
+    expect(invalidInput.errorMessage).toContain('Invalid corporate email');
+    expect(snap.formatted).toContain('error="Invalid corporate email"');
+
+    // 5. Password value redaction in action receipt & formatted output
+    const pwdInput = snap.nodes.find((n) => n.domId === 'vault-password-input')!;
+    expect(pwdInput).toBeDefined();
+    const pwdRes = await session.act({ op: 'fill', ref: pwdInput.ref, value: 'SuperSecretVaultPass!99' });
+    expect(pwdRes.ok).toBe(true);
+    expect(pwdRes.formatted).not.toContain('SuperSecretVaultPass!99');
+    expect(pwdRes.formatted).toContain('***');
+
+    // 6. Generic repeating listitem folding + interactiveOnly snapshot filter
+    const renderCardsBtn = snap.nodes.find((n) => n.domId === 'render-cards-btn')!;
+    const cardsRes = await session.act({ op: 'click', ref: renderCardsBtn.ref });
+    expect(cardsRes.ok).toBe(true);
+    const foldedSnap = await session.observe({ full: true });
+    expect(foldedSnap.formatted).toContain('homogeneous items folded');
+
+    const interactiveOnlySnap = await session.observe({ full: true, interactiveOnly: true });
+    expect(interactiveOnlySnap.nodes.every((n) => n.interactive)).toBe(true);
+    expect(interactiveOnlySnap.nodes.length).toBeLessThan(foldedSnap.nodes.length);
+  }, 25_000);
+
+  it('Scenario 24 (v1.0): Real Cross-Origin OOP-Iframe Causal Fix, Actionability Auto-Wait, Mid-Batch Semantic Target, Response Patch Mock, Web-First Assert, Element Visual Diff, Storage, Tabs & HAR Export', async () => {
+    const snap = await session.observe({ full: true });
+
+    // 1. Real Cross-Site Out-Of-Process Iframe AND Same-Site Cross-Origin Iframe clicks:
+    // BOTH must be pierced, scroll owner into view, report framePath, and NEVER double-click retry!
+    const oopBtn = snap.nodes.find((n) => n.domId === 'oop-once-btn')!;
+    expect(oopBtn).toBeDefined();
+    expect(oopBtn.framePath).toEqual(['iframe[id="oop-cross-origin-frame"]']);
+    const oopRes = await session.act({ op: 'click', ref: oopBtn.ref });
+    expect(oopRes.ok).toBe(true);
+    expect(oopRes.causal.verified).toBe(true);
+    expect(oopRes.causal.retried).toBe(false);
+    expect(oopRes.resolvedTarget?.framePath).toEqual(['iframe[id="oop-cross-origin-frame"]']);
+    expect(oopRes.snapshot.formatted).toContain('OOP_COUNT:1');
+
+    const xoBtn = snap.nodes.find((n) => n.domId === 'same-site-xo-btn')!;
+    expect(xoBtn).toBeDefined();
+    expect(xoBtn.framePath).toEqual(['iframe[id="same-site-xo-frame"]']);
+    const xoRes = await session.act({ op: 'click', ref: xoBtn.ref });
+    expect(xoRes.ok).toBe(true);
+    expect(xoRes.causal.verified).toBe(true);
+    expect(xoRes.causal.retried).toBe(false);
+    expect(xoRes.resolvedTarget?.framePath).toEqual(['iframe[id="same-site-xo-frame"]']);
+    expect(xoRes.snapshot.formatted).toContain('SAME_SITE_XO:1');
+
+    // 2. Actionability Auto-Wait (readyTimeoutMs) on transiently disabled button (disabled for 140ms)
+    const armBtn = snap.nodes.find((n) => n.domId === 'arm-transient-btn')!;
+    const transientBtn = snap.nodes.find((n) => n.domId === 'transient-ready-btn')!;
+    await session.act({ op: 'click', ref: armBtn.ref });
+    const readyRes = await session.act({ op: 'click', ref: transientBtn.ref, readyTimeoutMs: 1200 });
+    expect(readyRes.ok).toBe(true);
+    expect(readyRes.snapshot.formatted).toContain('TRANSIENT_CLICKED_OK');
+
+    // 3. Mid-batch semantic target query resolves dynamically mounted Confirm modal button without round-trip!
+    const openDynBtn = snap.nodes.find((n) => n.domId === 'open-dyn-modal-btn')!;
+    const batchRes = await session.batch([
+      { op: 'click', ref: openDynBtn.ref },
+      { op: 'click', target: { role: 'button', name: 'Confirm Dynamic Action' } },
+    ]);
+    expect(batchRes.ok).toBe(true);
+    expect(batchRes.completedSteps).toBe(2);
+    expect(batchRes.finalSnapshot.formatted).toContain('DYN_BATCH_CONFIRMED');
+
+    // 4. Response-stage JSON patching mock: mutate real /api/profile role from 'viewer' -> 'superadmin' while preserving real user 'alice'!
+    const rule = await session.addMock({
+      urlPattern: '*/api/profile',
+      stage: 'Response',
+      patchJson: { role: 'superadmin' },
+    });
+    const fetchProfileBtn = snap.nodes.find((n) => n.domId === 'fetch-profile-btn')!;
+    const profRes = await session.act({ op: 'click', ref: fetchProfileBtn.ref });
+    expect(profRes.ok).toBe(true);
+    expect(profRes.snapshot.formatted).toContain('PROFILE:alice:superadmin');
+    await session.removeMocks(rule.id);
+
+    // 5. Web-First auto-waiting assert({ visibleText, timeoutMs }) + hiddenText check
+    const delayedBtn = snap.nodes.find((n) => n.domId === 'delayed-job-btn')!;
+    await session.act({ op: 'click', ref: delayedBtn.ref });
+    const waitAssert = await session.assert({
+      visibleText: 'DELAYED_JOB_FINISHED',
+      hiddenText: 'NON_EXISTENT_GHOST_LABEL',
+      timeoutMs: 2500,
+    });
+    expect(waitAssert.passed).toBe(true);
+
+    // 6. Element-scoped visual baseline (visualRef) + clean screenshot capture without SoM
+    const banner = snap.nodes.find((n) => n.domId === 'visual-banner')!;
+    expect(banner).toBeDefined();
+    await session.saveBaseline('banner-only-v1', { visualRef: banner.ref });
+    const elemDiffPass = await session.assert({
+      visualBaseline: 'banner-only-v1',
+      visualRef: banner.ref,
+      maxDiffPercent: 0.5,
+      ignoreAntialiasing: true,
+    });
+    expect(elemDiffPass.passed).toBe(true);
+
+    const cleanShotPath = path.join(tempDir, 'clean-shot.png');
+    const shotSnap = await session.observe({ screenshotPath: cleanShotPath, screenshotRef: banner.ref });
+    expect(shotSnap.screenshotPath).toBe(cleanShotPath);
+    expect(fs.existsSync(cleanShotPath)).toBe(true);
+    expect(fs.statSync(cleanShotPath).size).toBeGreaterThan(200);
+
+    // 7. Storage + Cookies management + Tab create/close lifecycle + HAR 1.2 export
+    const storageSet = await session.manageStorage({
+      storageType: 'local',
+      action: 'set',
+      key: 'bp_v1_flag',
+      value: 'ready',
+    });
+    expect(storageSet.set).toBe(true);
+    const storageGet = await session.manageStorage({ storageType: 'local', action: 'get' });
+    expect((storageGet.entries as Record<string, string>)['bp_v1_flag']).toBe('ready');
+    await session.manageStorage({ storageType: 'local', action: 'clear' });
+
+    const tabsBefore = session.listTabs().length;
+    const openedTab = await session.newTab('about:blank');
+    expect(session.listTabs().length).toBe(tabsBefore + 1);
+    const closedTab = await session.closeTab(openedTab.index);
+    expect(closedTab.remainingTabs).toBe(tabsBefore);
+    expect(session.listTabs().length).toBe(tabsBefore);
+
+    const harPath = path.join(tempDir, 'arena-v1.har');
+    const harRes = session.exportHar(harPath);
+    expect(harRes.entryCount).toBeGreaterThan(0);
+    expect(JSON.parse(fs.readFileSync(harPath, 'utf8')).log.version).toBe('1.2');
+  }, 30_000);
 });

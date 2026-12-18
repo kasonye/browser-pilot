@@ -186,15 +186,18 @@ const sleepMs = (ms: number): Promise<void> =>
 export class ActionActuator {
   private pace: ActionPace;
   private cursorPos = { x: 420, y: 260 };
+  private readonly defaultReadyTimeoutMs: number;
 
   constructor(
     private readonly mux: CdpMultiplexer,
     private readonly perception: PerceptionEngine,
     private readonly telemetry: TelemetryMonitor,
     private readonly enableLiveHud = false,
-    initialPace?: ActionPace
+    initialPace?: ActionPace,
+    defaultReadyTimeoutMs = 0
   ) {
     this.pace = initialPace ?? (enableLiveHud ? 'human' : 'fast');
+    this.defaultReadyTimeoutMs = Math.max(0, defaultReadyTimeoutMs);
   }
 
   setPace(pace: ActionPace): void {
@@ -229,6 +232,8 @@ export class ActionActuator {
     let valueMutatedDirectly = false;
     let resolvedTarget: ResolvedTargetMeta | undefined;
     let resolvedDestTarget: ResolvedTargetMeta | undefined;
+    let activeTargetSession: CdpSession = pageSession;
+    let activeTargetContextId: number | undefined;
 
     const toTargetMeta = (b: InternalNodeBinding): ResolvedTargetMeta => ({
       ref: b.ref,
@@ -241,11 +246,50 @@ export class ActionActuator {
       placeholder: b.node.placeholder,
       interactiveSource: b.node.interactiveSource,
       ordinal: b.node.ordinal,
+      ...(b.node.framePath ? { framePath: b.node.framePath } : {}),
     });
 
-    const resolvePrimary = async (ref: string): Promise<InternalNodeBinding> => {
-      const b = await this.resolveOrHealBinding(pageSession, ref);
+    const resolvePrimary = async (ref?: string): Promise<InternalNodeBinding> => {
+      const readyTimeout = cmd.readyTimeoutMs ?? this.defaultReadyTimeoutMs;
+      let b: InternalNodeBinding;
+      if (ref) {
+        b = await this.resolveOrHealBinding(pageSession, ref);
+      } else if (cmd.target) {
+        b = await this.resolveSemanticBinding(pageSession, cmd.target, readyTimeout);
+        cmd = { ...cmd, ref: b.ref };
+      } else {
+        throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref or semantic target query`);
+      }
+
+      // Action-level short auto-wait if target is momentarily disabled or occluded
+      if (readyTimeout > 0 && cmd.op !== 'hover' && (b.node.states.disabled || b.node.occluded)) {
+        const deadline = Date.now() + readyTimeout;
+        while (Date.now() < deadline && (b.node.states.disabled || b.node.occluded)) {
+          await sleepMs(60);
+          await this.perception.captureSnapshot(this.mux, pageSession, { full: true, lightweight: true });
+          const refreshed = ref
+            ? this.perception.getBinding(ref)
+            : cmd.target
+              ? this.perception.resolveSemanticTarget(cmd.target)
+              : undefined;
+          if (refreshed) b = refreshed;
+        }
+      }
+
       resolvedTarget = toTargetMeta(b);
+      activeTargetSession = this.resolveTargetSession(pageSession, b);
+      activeTargetContextId = b.contextId;
+      if ((activeTargetSession !== pageSession || activeTargetContextId !== undefined) && baseline.targetMutationSeq === undefined) {
+        await this.perception.ensureInPageRuntime(activeTargetSession, activeTargetContextId);
+        const oopSeq = await activeTargetSession
+          .send<{ result?: { value?: number } }>('Runtime.evaluate', {
+            expression: 'window.__bp ? window.__bp.mutationSeq : 0',
+            returnByValue: true,
+            ...(activeTargetContextId !== undefined ? { contextId: activeTargetContextId } : {}),
+          })
+          .catch(() => null);
+        baseline.targetMutationSeq = oopSeq?.result?.value ?? 0;
+      }
       return b;
     };
 
@@ -307,11 +351,12 @@ export class ActionActuator {
         }
         case 'press': {
           const keyName = cmd.value ?? 'Enter';
-          if (cmd.ref) {
+          if (cmd.ref || cmd.target) {
             const binding = await resolvePrimary(cmd.ref);
             const targetSession = this.resolveTargetSession(pageSession, binding);
             await targetSession.send('Runtime.evaluate', {
               expression: `window.__bp.getElementById(${binding.bpId})?.focus()`,
+              ...(binding.contextId !== undefined ? { contextId: binding.contextId } : {}),
             });
           }
           await this.dispatchKeyPress(pageSession, keyName);
@@ -320,9 +365,9 @@ export class ActionActuator {
         case 'type': {
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', 'type requires text in value');
           const timings = this.getTimings();
-          if (cmd.ref) {
+          if (cmd.ref || cmd.target) {
             const binding = await resolvePrimary(cmd.ref);
-            await this.clickTarget(pageSession, binding, 'left', 1, `focus ${cmd.ref}`);
+            await this.clickTarget(pageSession, binding, 'left', 1, `focus ${binding.ref}`);
             await sleepMs(timings.postClickToTypeMs);
           }
           if (timings.charDelayMs > 0 && cmd.value.length > 0) {
@@ -347,7 +392,7 @@ export class ActionActuator {
         }
         case 'fill':
         case 'select': {
-          if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
+          if (!cmd.ref && !cmd.target) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref or target`);
           if (cmd.value === undefined) throw new BpError('INVALID_PARAMS', `${cmd.op} requires value`);
           const timings = this.getTimings();
           const binding = await resolvePrimary(cmd.ref);
@@ -381,10 +426,11 @@ export class ActionActuator {
               }>('Runtime.evaluate', {
                 expression: `window.__bp?.resolveFillTargetBox(${binding.bpId})`,
                 returnByValue: true,
+                ...(binding.contextId !== undefined ? { contextId: binding.contextId } : {}),
               })
               .catch(() => null);
             const fb = fillBoxRes?.result?.value;
-            if (fb && targetSession === pageSession) {
+            if (fb && targetSession === pageSession && !binding.crossOriginFrameId) {
               clickX = fb.x;
               clickY = fb.y;
               visualRect = fb.rect;
@@ -393,6 +439,7 @@ export class ActionActuator {
           }
 
           const showHud = this.enableLiveHud || this.pace !== 'fast';
+          const safeHudValue = binding.node.inputType === 'password' ? '********' : cmd.value.slice(0, 22);
           let physicallyFocused = false;
 
           // Humanized Step 1 & 2: Visibly glide mouse along curved trajectory & physically click focus!
@@ -400,8 +447,8 @@ export class ActionActuator {
           if (!isPortalCombobox && timings.baseGlideMs > 0) {
             const hudLabel =
               cmd.op === 'fill'
-                ? `focus & type ${cmd.ref} "${cmd.value.slice(0, 22)}"`
-                : `select ${cmd.ref} "${cmd.value.slice(0, 22)}"`;
+                ? `focus & type ${binding.ref} "${safeHudValue}"`
+                : `select ${binding.ref} "${safeHudValue}"`;
 
             await this.glideMouseTrajectory(pageSession, clickX, clickY, hudLabel, visualRect);
             await sleepMs(timings.preClickPauseMs);
@@ -442,7 +489,7 @@ export class ActionActuator {
               pageSession,
               clickX,
               clickY,
-              `${cmd.op} ${cmd.ref} "${cmd.value.slice(0, 22)}"`,
+              `${cmd.op} ${binding.ref} "${safeHudValue}"`,
               visualRect,
               'type'
             );
@@ -457,6 +504,7 @@ export class ActionActuator {
                 currentValue?: string;
                 needsPortalSelect?: boolean;
                 needsKeystrokeFallback?: boolean;
+                needsRichTextPaste?: boolean;
                 reason?: string;
               };
             };
@@ -466,12 +514,16 @@ export class ActionActuator {
               : `window.__bp.syncValue(${binding.bpId}, ${JSON.stringify(cmd.value)})`,
             awaitPromise: useHumanStream,
             returnByValue: true,
+            ...(binding.contextId !== undefined ? { contextId: binding.contextId } : {}),
           });
 
           const syncInfo = syncRes.result?.value;
 
           if (syncInfo?.needsPortalSelect || (cmd.op === 'select' && !syncInfo?.ok && binding.node.tag !== 'select')) {
-            await this.executePortalComboboxSelect(pageSession, targetSession, binding, cmd.value);
+            await this.executePortalComboboxSelect(pageSession, targetSession, binding, cmd.value, cmd.timeoutMs);
+            valueMutatedDirectly = true;
+          } else if (syncInfo?.needsRichTextPaste) {
+            await this.executeRichTextInsertFill(pageSession, targetSession, binding, cmd.value, physicallyFocused);
             valueMutatedDirectly = true;
           } else if (syncInfo?.needsKeystrokeFallback) {
             await this.executePhysicalKeystrokeFill(
@@ -483,7 +535,7 @@ export class ActionActuator {
             );
             valueMutatedDirectly = true;
           } else if (!syncInfo?.ok) {
-            throw new BpError('INVALID_PARAMS', syncInfo?.reason ?? `Failed to ${cmd.op} ${cmd.ref}`);
+            throw new BpError('INVALID_PARAMS', syncInfo?.reason ?? `Failed to ${cmd.op} ${binding.ref}`);
           } else if (syncInfo.previousValue !== syncInfo.currentValue || syncInfo.currentValue === cmd.value) {
             valueMutatedDirectly = true;
           }
@@ -499,12 +551,12 @@ export class ActionActuator {
         }
         case 'check':
         case 'uncheck': {
-          if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref`);
+          if (!cmd.ref && !cmd.target) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref or target`);
           const binding = await resolvePrimary(cmd.ref);
           this.ensureNotDisabled(binding);
           const wantChecked = cmd.op === 'check';
           if (binding.node.states.checked !== wantChecked) {
-            const sc = await this.clickTarget(pageSession, binding, 'left', 1, `${cmd.op} ${cmd.ref}`);
+            const sc = await this.clickTarget(pageSession, binding, 'left', 1, `${cmd.op} ${binding.ref}`);
             if (sc) scrolledDuringAct = true;
           } else {
             valueMutatedDirectly = true; // idempotent already in desired state
@@ -516,7 +568,7 @@ export class ActionActuator {
         case 'rightclick':
         case 'hover': {
           // Coordinate fallback mode (Canvas / WebGL / PDF / SVG / Map interactions without DOM ref)
-          if (!cmd.ref && typeof cmd.x === 'number' && typeof cmd.y === 'number') {
+          if (!cmd.ref && !cmd.target && typeof cmd.x === 'number' && typeof cmd.y === 'number') {
             const pt = { x: cmd.x, y: cmd.y };
             const timings = this.getTimings();
             if (cmd.op === 'hover') {
@@ -541,7 +593,9 @@ export class ActionActuator {
             break;
           }
 
-          if (!cmd.ref) throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref (or x, y coordinates)`);
+          if (!cmd.ref && !cmd.target) {
+            throw new BpError('INVALID_PARAMS', `${cmd.op} requires target element ref, semantic target, or (x, y) coordinates`);
+          }
           const binding = await resolvePrimary(cmd.ref);
           if (cmd.op !== 'hover') this.ensureNotDisabled(binding);
 
@@ -550,9 +604,9 @@ export class ActionActuator {
             const pt = await this.prepareClickCoordinates(pageSession, binding);
             if (pt.scrolled) scrolledDuringAct = true;
             if (timings.baseGlideMs > 0) {
-              await this.glideMouseTrajectory(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect);
+              await this.glideMouseTrajectory(pageSession, pt.x, pt.y, `hover ${binding.ref}`, pt.rect);
             } else if (this.enableLiveHud) {
-              void this.emitHud(pageSession, pt.x, pt.y, `hover ${cmd.ref}`, pt.rect, 'move');
+              void this.emitHud(pageSession, pt.x, pt.y, `hover ${binding.ref}`, pt.rect, 'move');
             }
             await pageSession.send('Input.dispatchMouseEvent', {
               type: 'mouseMoved',
@@ -577,7 +631,7 @@ export class ActionActuator {
               binding,
               button,
               clickCount,
-              `${cmd.op} ${cmd.ref}${binding.node.name ? ` "${binding.node.name.slice(0, 24)}"` : ''}`
+              `${cmd.op} ${binding.ref}${binding.node.name ? ` "${binding.node.name.slice(0, 24)}"` : ''}`
             );
             if (sc) scrolledDuringAct = true;
             await sleepMs(this.getTimings().postComponentPauseMs);
@@ -585,7 +639,7 @@ export class ActionActuator {
           break;
         }
         case 'upload': {
-          if (!cmd.ref) throw new BpError('INVALID_PARAMS', 'upload requires target element ref');
+          if (!cmd.ref && !cmd.target) throw new BpError('INVALID_PARAMS', 'upload requires target element ref or target');
           const rawFiles = cmd.files && cmd.files.length > 0 ? cmd.files : cmd.value ? [cmd.value] : [];
           if (rawFiles.length === 0) {
             throw new BpError('INVALID_PARAMS', 'upload requires at least one file path in files[] or value');
@@ -738,6 +792,8 @@ export class ActionActuator {
     let settleMs = await this.waitAdaptiveQuiescence(pageSession, telemetryCp, cmd.op);
     let signals = await this.detectCausalSignals(
       pageSession,
+      activeTargetSession,
+      activeTargetContextId,
       baseline,
       telemetryCp,
       cmd,
@@ -760,6 +816,8 @@ export class ActionActuator {
       settleMs += await this.waitAdaptiveQuiescence(pageSession, telemetryCp, cmd.op);
       signals = await this.detectCausalSignals(
         pageSession,
+        activeTargetSession,
+        activeTargetContextId,
         baseline,
         telemetryCp,
         cmd,
@@ -839,6 +897,29 @@ export class ActionActuator {
       ...receiptBase,
       formatted: this.formatReceipt(receiptBase),
     };
+  }
+
+  private async resolveSemanticBinding(
+    pageSession: CdpSession,
+    target: NonNullable<ActionCommand['target']>,
+    readyTimeoutMs = 0
+  ): Promise<InternalNodeBinding> {
+    let found = this.perception.resolveSemanticTarget(target);
+    if (found) return found;
+
+    const deadline = Date.now() + Math.max(0, readyTimeoutMs);
+    do {
+      await this.perception.captureSnapshot(this.mux, pageSession, { full: true, lightweight: true });
+      found = this.perception.resolveSemanticTarget(target);
+      if (found) return found;
+      if (Date.now() < deadline) await sleepMs(60);
+    } while (Date.now() < deadline);
+
+    throw new BpError(
+      'REF_NOT_FOUND',
+      `Semantic target ${JSON.stringify(target)} not found in current page snapshot.`,
+      { suggestion: 'Run observe (bp obs) to verify the element role/name or increase readyTimeoutMs.' }
+    );
   }
 
   private async resolveOrHealBinding(
@@ -936,22 +1017,24 @@ export class ActionActuator {
     pageSession: CdpSession,
     targetSession: CdpSession,
     binding: InternalNodeBinding,
-    optionText: string
+    optionText: string,
+    timeoutMs?: number
   ): Promise<void> {
     // 1. Open custom combobox dropdown if not already expanded
     if (binding.node.states.expanded !== true) {
       await this.clickTarget(pageSession, binding, 'left', 1, `open combobox ${binding.ref}`);
     }
 
-    // 2. Poll up to 1500ms for portal options to mount in DOM (early exit in ~25ms for local portals!).
-    // If not visible after ~160ms and the combobox has a searchable <input> (AntD showSearch / MUI Autocomplete),
+    // 2. Poll up to timeoutMs (default 2000ms) for portal options to mount in DOM (early exit in ~25ms for local portals!).
+    // If not visible after ~140ms and the combobox has a searchable <input> (AntD showSearch / MUI Autocomplete),
     // automatically type the query to trigger local/async filtering!
     let foundOption: { found: boolean; x?: number; y?: number; matchedText?: string; reason?: string } = {
       found: false,
     };
     let triedSearchInput = false;
     const pollStart = Date.now();
-    const deadline = pollStart + 1500;
+    const effectiveWaitMs = Math.min(30_000, Math.max(1500, timeoutMs ?? 2000));
+    const deadline = pollStart + effectiveWaitMs;
 
     while (Date.now() < deadline) {
       const res = await targetSession.send<{ result?: { value?: typeof foundOption } }>(
@@ -1045,6 +1128,61 @@ export class ActionActuator {
     });
   }
 
+  /**
+   * Physical Select-All + Backspace + Input.insertText flow for structured rich-text editors
+   * (ProseMirror / TipTap / Slate / Lexical / CodeMirror / Monaco) whose internal state breaks
+   * if mutated via `el.innerText = value`.
+   */
+  private async executeRichTextInsertFill(
+    pageSession: CdpSession,
+    targetSession: CdpSession,
+    binding: InternalNodeBinding,
+    text: string,
+    alreadyFocused = false
+  ): Promise<void> {
+    if (!alreadyFocused) {
+      await this.clickTarget(pageSession, binding, 'left', 1, `focus editor ${binding.ref}`);
+      await sleepMs(this.getTimings().postClickToTypeMs);
+    }
+
+    const modBit = process.platform === 'darwin' ? 4 : 2;
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      modifiers: modBit,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+    });
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      modifiers: modBit,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+    });
+    await this.dispatchKeyPress(pageSession, 'Backspace');
+
+    if (text.length > 0) {
+      const timings = this.getTimings();
+      if (timings.charDelayMs > 0) {
+        const stepSize = Math.max(1, Math.ceil(text.length / 48));
+        for (let pos = 0; pos < text.length; pos += stepSize) {
+          await pageSession.send('Input.insertText', { text: text.slice(pos, pos + stepSize) });
+          if (pos + stepSize < text.length) await sleepMs(timings.charDelayMs);
+        }
+      } else {
+        await pageSession.send('Input.insertText', { text });
+      }
+    }
+
+    await targetSession
+      .send('Runtime.evaluate', {
+        expression: `(() => { const el = window.__bp.getElementById(${binding.bpId}); if (el) { el.dispatchEvent(new Event('change', { bubbles: true })); } })()`,
+        ...(binding.contextId !== undefined ? { contextId: binding.contextId } : {}),
+      })
+      .catch(() => {});
+  }
+
   private async executePhysicalKeystrokeFill(
     pageSession: CdpSession,
     targetSession: CdpSession,
@@ -1110,6 +1248,7 @@ export class ActionActuator {
     await targetSession
       .send('Runtime.evaluate', {
         expression: `(() => { const el = window.__bp.getElementById(${binding.bpId}); if (el) { el.dispatchEvent(new Event('change', { bubbles: true })); } })()`,
+        ...(binding.contextId !== undefined ? { contextId: binding.contextId } : {}),
       })
       .catch(() => {});
   }
@@ -1139,7 +1278,20 @@ export class ActionActuator {
     safePoint?: { x: number; y: number };
     rect?: { x: number; y: number; width: number; height: number };
   }> {
-    await this.perception.ensureInPageRuntime(targetSession);
+    const isRemoteFrame = targetSession !== pageSession || Boolean(binding.crossOriginFrameId);
+    let parentScrolled = false;
+    if (isRemoteFrame) {
+      const ownerFrameId = binding.crossOriginFrameId ?? targetSession.targetInfo?.targetId;
+      const ownerFrameUrl = targetSession !== pageSession ? targetSession.targetInfo?.url : undefined;
+      parentScrolled = await this.perception.scrollFrameOwnerIntoView(
+        pageSession,
+        ownerFrameId,
+        ownerFrameUrl
+      );
+    }
+
+    const ctxParam = binding.contextId !== undefined ? { contextId: binding.contextId } : {};
+    await this.perception.ensureInPageRuntime(targetSession, binding.contextId);
     let res = await targetSession.send<{
       result?: {
         value?: {
@@ -1154,6 +1306,7 @@ export class ActionActuator {
     }>('Runtime.evaluate', {
       expression: `window.__bp.scrollElementIntoSafeView(${binding.bpId})`,
       returnByValue: true,
+      ...ctxParam,
     });
 
     let info = res.result?.value;
@@ -1163,11 +1316,16 @@ export class ActionActuator {
       if (healed) {
         binding.bpId = healed.bpId;
         binding.backendNodeId = healed.backendNodeId;
+        binding.cdpSessionId = healed.cdpSessionId;
+        binding.contextId = healed.contextId;
+        binding.crossOriginFrameId = healed.crossOriginFrameId;
         binding.node = healed.node;
         const healedSession = this.resolveTargetSession(pageSession, healed);
+        await this.perception.ensureInPageRuntime(healedSession, healed.contextId);
         res = await healedSession.send('Runtime.evaluate', {
           expression: `window.__bp.scrollElementIntoSafeView(${healed.bpId})`,
           returnByValue: true,
+          ...(healed.contextId !== undefined ? { contextId: healed.contextId } : {}),
         });
         info = res.result?.value;
       }
@@ -1191,11 +1349,14 @@ export class ActionActuator {
       );
     }
 
-    // Apply accurate live OOP cross-origin iframe viewport offset (safe even after iframe internal scroll!)
+    // Apply accurate live OOP / same-process cross-origin iframe viewport offset (safe even after scrolling!)
     let safePoint = info.safePoint;
     let rect = info.rect;
-    if (targetSession !== pageSession && info.rect) {
-      const oopOffset = await this.perception.resolveOopIframeOffset(pageSession, targetSession);
+    if (isRemoteFrame && info.rect) {
+      const oopOffset =
+        targetSession !== pageSession
+          ? await this.perception.resolveOopIframeOffset(pageSession, targetSession)
+          : await this.perception.resolveFrameOwnerOffset(pageSession, binding.crossOriginFrameId);
       if (oopOffset && (Math.abs(oopOffset.x) > 0.5 || Math.abs(oopOffset.y) > 0.5)) {
         rect = {
           x: Math.round((info.rect.x + oopOffset.x) * 10) / 10,
@@ -1213,7 +1374,7 @@ export class ActionActuator {
     }
 
     return {
-      scrolled: info.scrolled,
+      scrolled: info.scrolled || parentScrolled,
       safePoint,
       rect,
     };
@@ -1566,7 +1727,14 @@ export class ActionActuator {
   private async capturePreBaseline(
     pageSession: CdpSession,
     ref?: string
-  ): Promise<{ url: string; mutationSeq: number; focusedBpId?: number; targetBpId?: number; targetVal?: string }> {
+  ): Promise<{
+    url: string;
+    mutationSeq: number;
+    targetMutationSeq?: number;
+    focusedBpId?: number;
+    targetBpId?: number;
+    targetVal?: string;
+  }> {
     const binding = ref ? this.perception.getBinding(ref) : undefined;
     const evalRes = await pageSession
       .send<{ result?: { value?: { url: string; mutationSeq: number; focusedBpId?: number } } }>(
@@ -1578,9 +1746,26 @@ export class ActionActuator {
       )
       .catch(() => ({ result: { value: { url: '', mutationSeq: 0, focusedBpId: undefined } } }));
 
+    let targetMutationSeq: number | undefined;
+    if (binding) {
+      const targetSession = this.resolveTargetSession(pageSession, binding);
+      if (targetSession !== pageSession || binding.contextId !== undefined) {
+        await this.perception.ensureInPageRuntime(targetSession, binding.contextId).catch(() => {});
+        const oopRes = await targetSession
+          .send<{ result?: { value?: number } }>('Runtime.evaluate', {
+            expression: 'window.__bp ? window.__bp.mutationSeq : 0',
+            returnByValue: true,
+            ...(binding.contextId !== undefined ? { contextId: binding.contextId } : {}),
+          })
+          .catch(() => null);
+        targetMutationSeq = oopRes?.result?.value ?? 0;
+      }
+    }
+
     return {
       url: evalRes.result?.value?.url ?? '',
       mutationSeq: evalRes.result?.value?.mutationSeq ?? 0,
+      targetMutationSeq,
       focusedBpId: evalRes.result?.value?.focusedBpId,
       targetBpId: binding?.bpId,
       targetVal: binding?.node.value,
@@ -1627,7 +1812,16 @@ export class ActionActuator {
 
   private async detectCausalSignals(
     pageSession: CdpSession,
-    baseline: { url: string; mutationSeq: number; focusedBpId?: number; targetBpId?: number; targetVal?: string },
+    targetSession: CdpSession,
+    targetContextId: number | undefined,
+    baseline: {
+      url: string;
+      mutationSeq: number;
+      targetMutationSeq?: number;
+      focusedBpId?: number;
+      targetBpId?: number;
+      targetVal?: string;
+    },
     cp: TelemetryCheckpoint,
     cmd: ActionCommand,
     scrolledDuringAct: boolean,
@@ -1657,8 +1851,22 @@ export class ActionActuator {
     const postSeq = postEval.result?.value?.mutationSeq ?? baseline.mutationSeq;
     const postFocus = postEval.result?.value?.focusedBpId;
 
+    let oopMutated = false;
+    if ((targetSession !== pageSession || targetContextId !== undefined) && baseline.targetMutationSeq !== undefined) {
+      const oopPost = await targetSession
+        .send<{ result?: { value?: number } }>('Runtime.evaluate', {
+          expression: 'window.__bp ? window.__bp.mutationSeq : 0',
+          returnByValue: true,
+          ...(targetContextId !== undefined ? { contextId: targetContextId } : {}),
+        })
+        .catch(() => null);
+      if ((oopPost?.result?.value ?? baseline.targetMutationSeq) > baseline.targetMutationSeq) {
+        oopMutated = true;
+      }
+    }
+
     if (postUrl !== baseline.url) signals.push('url_changed');
-    if (postSeq > baseline.mutationSeq) signals.push('dom_mutated');
+    if (postSeq > baseline.mutationSeq || oopMutated) signals.push('dom_mutated');
     if (valueMutatedDirectly) signals.push('value_changed');
     if (scrolledDuringAct) signals.push('scroll_changed');
 
@@ -1695,8 +1903,17 @@ export class ActionActuator {
   }
 
   private formatReceipt(r: Omit<ActionReceipt, 'formatted'>): string {
+    const isPassword =
+      r.resolvedTarget?.inputType === 'password' &&
+      (r.action.op === 'fill' || r.action.op === 'type');
+    const safeDisplayVal =
+      r.action.value !== undefined
+        ? isPassword
+          ? '********'
+          : r.action.value.slice(0, 60)
+        : undefined;
     const cmdStr = `${r.action.op}${r.action.ref ? ' ' + r.action.ref : ''}${
-      r.action.value !== undefined ? ` "${r.action.value.slice(0, 60)}"` : ''
+      safeDisplayVal !== undefined ? ` "${safeDisplayVal}"` : ''
     }`;
 
     const lines: string[] = [];

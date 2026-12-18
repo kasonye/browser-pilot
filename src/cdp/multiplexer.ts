@@ -33,6 +33,7 @@ export class CdpSession extends EventEmitter {
   public targetInfo?: TargetInfo;
   public parentSessionId?: string;
   private readonly mux: CdpMultiplexer;
+  private readonly defaultContextByFrame = new Map<string, number>();
 
   constructor(mux: CdpMultiplexer, sessionId?: string, targetInfo?: TargetInfo, parentSessionId?: string) {
     super();
@@ -41,6 +42,28 @@ export class CdpSession extends EventEmitter {
     this.sessionId = sessionId;
     this.targetInfo = targetInfo;
     this.parentSessionId = parentSessionId;
+
+    this.on('Runtime.executionContextCreated', (params: any) => {
+      const ctx = params?.context;
+      const frameId = ctx?.auxData?.frameId;
+      if (typeof ctx?.id === 'number' && typeof frameId === 'string' && ctx?.auxData?.isDefault) {
+        this.defaultContextByFrame.set(frameId, ctx.id);
+      }
+    });
+    this.on('Runtime.executionContextDestroyed', (params: any) => {
+      const deadId = params?.executionContextId;
+      if (typeof deadId !== 'number') return;
+      for (const [fId, cId] of this.defaultContextByFrame.entries()) {
+        if (cId === deadId) this.defaultContextByFrame.delete(fId);
+      }
+    });
+    this.on('Runtime.executionContextsCleared', () => {
+      this.defaultContextByFrame.clear();
+    });
+  }
+
+  getDefaultContextId(frameId: string): number | undefined {
+    return this.defaultContextByFrame.get(frameId);
   }
 
   send<T = any>(method: string, params?: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {

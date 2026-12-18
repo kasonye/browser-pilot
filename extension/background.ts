@@ -1,14 +1,16 @@
 /**
- * Browser-Pilot Chrome MV3 Extension Background Relay (Multi-Tab + Auto-Reconnect).
+ * Browser-Pilot Chrome MV3 Extension Background Relay (v1.0: Multi-Tab + Auto-Reconnect + SW State Persistence).
  * Bridges chrome.debugger (CDP 1.3) on one or more live Chrome tabs (including window.open popups)
- * to the local Browser-Pilot Daemon (ws://127.0.0.1:19222/extension)
- * without restarting Chrome or enabling global remote debugging flags.
+ * to the local Browser-Pilot Daemon without restarting Chrome or enabling global remote debugging flags.
+ * Persists bridged tab IDs in chrome.storage.session so MV3 Service Worker restarts recover cleanly,
+ * and supports custom port/token settings via chrome.storage.local (`bp_ext_port`, `bp_ext_token`).
  */
 
 declare const chrome: any;
 
-const RELAY_URL = 'ws://127.0.0.1:19222/extension';
+const DEFAULT_RELAY_PORT = 19222;
 const KEEPALIVE_ALARM = 'bp-ext-keepalive';
+const SESSION_STORAGE_KEY = 'bp_bridged_tab_ids';
 const MAX_RECONNECT_ATTEMPTS = 5;
 
 interface BridgedTab {
@@ -40,6 +42,68 @@ function parseTabIdFromTargetId(targetId?: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
+async function resolveRelayUrl(): Promise<string> {
+  try {
+    const cfg = await chrome.storage?.local?.get?.(['bp_ext_port', 'bp_ext_token']);
+    const port = Number(cfg?.bp_ext_port) || DEFAULT_RELAY_PORT;
+    const token = typeof cfg?.bp_ext_token === 'string' && cfg.bp_ext_token.trim() ? cfg.bp_ext_token.trim() : '';
+    return token
+      ? `ws://127.0.0.1:${port}/extension?token=${encodeURIComponent(token)}`
+      : `ws://127.0.0.1:${port}/extension`;
+  } catch {
+    return `ws://127.0.0.1:${DEFAULT_RELAY_PORT}/extension`;
+  }
+}
+
+async function persistBridgedTabs(): Promise<void> {
+  try {
+    await chrome.storage?.session?.set?.({
+      [SESSION_STORAGE_KEY]: Array.from(bridgedTabs.keys()),
+    });
+  } catch {
+    // ignore if storage.session unavailable
+  }
+}
+
+async function restoreBridgedTabsOnWake(): Promise<void> {
+  try {
+    const data = await chrome.storage?.session?.get?.([SESSION_STORAGE_KEY]);
+    const savedIds: number[] = Array.isArray(data?.[SESSION_STORAGE_KEY]) ? data[SESSION_STORAGE_KEY] : [];
+    if (savedIds.length === 0) return;
+
+    const liveTargets: Array<{ tabId?: number; attached?: boolean }> =
+      (await chrome.debugger?.getTargets?.()) ?? [];
+    const attachedTabIds = new Set(
+      liveTargets.filter((t) => t.attached && typeof t.tabId === 'number').map((t) => t.tabId!)
+    );
+
+    for (const tabId of savedIds) {
+      if (!attachedTabIds.has(tabId) || bridgedTabs.has(tabId)) continue;
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        const entry: BridgedTab = {
+          tabId,
+          sessionId: toSessionId(tabId),
+          targetId: toTargetId(tabId),
+          title: tab?.title ?? '',
+          url: tab?.url ?? '',
+        };
+        bridgedTabs.set(tabId, entry);
+        sessionToTabId.set(entry.sessionId, tabId);
+      } catch {
+        // tab closed while SW slept
+      }
+    }
+
+    if (bridgedTabs.size > 0) {
+      await persistBridgedTabs();
+      void connectRelaySocket();
+    }
+  } catch {
+    // ignore recovery failure
+  }
+}
+
 function setTabBadge(tabId: number, text: string, color: string): void {
   try {
     chrome.action.setBadgeText({ tabId, text });
@@ -57,7 +121,7 @@ function setAllBadges(text: string, color: string): void {
 
 function startKeepalive(): void {
   try {
-    chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.35 });
+    chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
   } catch {
     // ignore if alarms unavailable
   }
@@ -124,7 +188,12 @@ async function attachSingleTab(tab: { id?: number; title?: string; url?: string 
   };
   bridgedTabs.set(tabId, entry);
   sessionToTabId.set(entry.sessionId, tabId);
-  setTabBadge(tabId, ws && ws.readyState === WebSocket.OPEN ? 'ON' : '...', ws && ws.readyState === WebSocket.OPEN ? '#059669' : '#d97706');
+  await persistBridgedTabs();
+  setTabBadge(
+    tabId,
+    ws && ws.readyState === WebSocket.OPEN ? 'ON' : '...',
+    ws && ws.readyState === WebSocket.OPEN ? '#059669' : '#d97706'
+  );
   emitAttached(entry);
   return entry;
 }
@@ -135,6 +204,7 @@ async function detachSingleTab(tabId: number, skipDebuggerDetach = false): Promi
 
   bridgedTabs.delete(tabId);
   sessionToTabId.delete(entry.sessionId);
+  await persistBridgedTabs();
   emitDetached(entry);
 
   if (!skipDebuggerDetach) {
@@ -180,18 +250,19 @@ function scheduleReconnect(): void {
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     if (!manualDetach && bridgedTabs.size > 0) {
-      connectRelaySocket();
+      void connectRelaySocket();
     }
   }, delayMs);
 }
 
-function connectRelaySocket(): void {
+async function connectRelaySocket(): Promise<void> {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
   manualDetach = false;
 
-  const sock = new WebSocket(RELAY_URL);
+  const relayUrl = await resolveRelayUrl();
+  const sock = new WebSocket(relayUrl);
   ws = sock;
 
   sock.onopen = () => {
@@ -240,7 +311,7 @@ async function toggleTabBridge(tab: any): Promise<void> {
 
   try {
     await attachSingleTab(tab);
-    connectRelaySocket();
+    await connectRelaySocket();
   } catch {
     setTabBadge(tab.id, 'ERR', '#dc2626');
   }
@@ -256,7 +327,7 @@ async function handleIncomingCdpCommand(msg: any): Promise<void> {
       ws.send(JSON.stringify({ id, result: { product: 'Chrome-Extension-Bridge', protocolVersion: '1.3' } }));
       return;
     }
-    if (method === 'Browser.setDownloadBehavior') {
+    if (method === 'Browser.setDownloadBehavior' || method === 'Browser.grantPermissions') {
       ws.send(JSON.stringify({ id, result: {} }));
       return;
     }
@@ -392,7 +463,14 @@ chrome.tabs?.onUpdated?.addListener((tabId: number, changeInfo: any, tab: any) =
 });
 
 chrome.alarms?.onAlarm?.addListener((alarm: any) => {
-  if (alarm?.name === KEEPALIVE_ALARM && ws && ws.readyState === WebSocket.OPEN) {
-    ws.send('{"type":"bp-ping"}');
+  if (alarm?.name === KEEPALIVE_ALARM) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send('{"type":"bp-ping"}');
+    } else if (bridgedTabs.size > 0 && !manualDetach) {
+      void connectRelaySocket();
+    }
   }
 });
+
+// Recover bridged tabs if MV3 Service Worker wakes up after Chrome idle suspension
+void restoreBridgedTabsOnWake();

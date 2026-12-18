@@ -8,15 +8,30 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: ['20', '22']
+        exclude:
+          - os: macos-latest
+            node-version: '20'
+          - os: windows-latest
+            node-version: '20'
+
+    runs-on: ${{ matrix.os }}
+
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: ${{ matrix.node-version }}
           cache: 'npm'
       - run: npm ci
       - run: npm run build
       - run: npm run typecheck
-      - run: npx vitest run tests/unit/core.test.ts
-      - run: npx vitest run tests/arena/benchmark.test.ts
+      - run: npm run test:unit
+      - run: npm run test:arena
+      - name: Run Firefox WebDriver BiDi Arena Suite
+        if: matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest'
+        run: npm run test:firefox

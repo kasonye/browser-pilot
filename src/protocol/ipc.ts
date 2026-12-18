@@ -21,9 +21,20 @@ export type ActionOp =
   | 'eval'
   | 'wait';
 
+export interface ActionTargetQuery {
+  role?: string;
+  name?: string;
+  tag?: string;
+  placeholder?: string;
+  testId?: string;
+  text?: string;
+  nth?: number;
+}
+
 export interface ActionCommand {
   op: ActionOp;
   ref?: string;
+  target?: ActionTargetQuery;
   targetRef?: string;
   x?: number;
   y?: number;
@@ -40,6 +51,7 @@ export interface ActionCommand {
   waitForHidden?: string;
   waitForUrl?: string;
   waitForResponse?: string;
+  readyTimeoutMs?: number;
   expectEffect?: boolean;
   noRetry?: boolean;
   stepNote?: string;
@@ -70,6 +82,7 @@ export interface NetworkRecord {
   durationMs?: number;
   failedText?: string;
   requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
   requestBody?: string;
   responseBody?: string;
   isStreaming?: boolean;
@@ -142,6 +155,7 @@ export interface ResolvedTargetMeta {
   placeholder?: string;
   interactiveSource?: string;
   ordinal?: number;
+  framePath?: string[];
 }
 
 export interface ActionReceipt {
@@ -184,11 +198,16 @@ export interface AssertOptions {
   noUiAnomalies?: boolean;
   downloadedFile?: string;
   visualBaseline?: string;
+  visualRef?: string;
+  fullPageVisual?: boolean;
+  ignoreAntialiasing?: boolean;
   maskRefs?: string[];
   maxDiffPercent?: number;
   diffOutPath?: string;
   maxApiLatencyMs?: number;
   maxCls?: number;
+  maxLcpMs?: number;
+  timeoutMs?: number;
   note?: string;
 }
 
@@ -212,8 +231,10 @@ export interface VisualDiffResult {
 export interface MockRuleInput {
   urlPattern: string;
   method?: string;
+  stage?: 'Request' | 'Response';
   status?: number;
   body?: string;
+  patchJson?: Record<string, unknown>;
   contentType?: string;
   headers?: Record<string, string>;
   delayMs?: number;
@@ -228,11 +249,20 @@ export interface MockRuleInfo extends MockRuleInput {
 
 export type ActionPace = 'human' | 'fast' | 'slow';
 
+export type NetworkPreset = 'slow-3g' | 'fast-3g' | 'offline' | 'online';
+
 export interface EmulationOptions {
   device?: 'desktop' | 'tablet' | 'mobile';
   viewport?: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
   colorScheme?: 'dark' | 'light' | 'no-preference';
   offline?: boolean;
+  networkPreset?: NetworkPreset;
+  latencyMs?: number;
+  downloadKbps?: number;
+  uploadKbps?: number;
+  extraHeaders?: Record<string, string>;
+  geolocation?: { latitude: number; longitude: number; accuracy?: number };
+  permissions?: string[];
   timezoneId?: string;
   locale?: string;
   pace?: ActionPace;
@@ -257,6 +287,8 @@ export interface SessionOpenParams {
   viewport?: { width: number; height: number };
   ignoreHTTPSErrors?: boolean;
   softErrorRules?: SoftErrorRuleConfig;
+  telemetryIgnorePatterns?: string[];
+  readyTimeoutMs?: number;
 }
 
 export interface SessionAttachParams {
@@ -266,6 +298,8 @@ export interface SessionAttachParams {
   targetUrlFilter?: string;
   pace?: ActionPace;
   softErrorRules?: SoftErrorRuleConfig;
+  telemetryIgnorePatterns?: string[];
+  readyTimeoutMs?: number;
 }
 
 export interface SoftErrorRuleConfig {
@@ -286,8 +320,12 @@ export type DaemonMethod =
   | 'session.tabs'
   | 'session.switchTab'
   | 'session.newTab'
+  | 'session.closeTab'
   | 'session.saveState'
   | 'session.loadState'
+  | 'session.cookies'
+  | 'session.storage'
+  | 'session.handoff'
   | 'session.emulate'
   | 'session.dialog'
   | 'visual.saveBaseline'
@@ -302,6 +340,7 @@ export type DaemonMethod =
   | 'telemetry.inspect'
   | 'telemetry.console'
   | 'telemetry.ws'
+  | 'telemetry.exportHar'
   | 'telemetry.clear'
   | 'report.export';
 

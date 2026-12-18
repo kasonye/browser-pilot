@@ -1,6 +1,6 @@
 {
   "name": "browser-pilot",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "description": "Ultra-fast, high-accuracy Dual-Engine (Chromium CDP + Firefox WebDriver BiDi) interactive browser QA engine for AI agents",
   "license": "MIT",
   "repository": {
@@ -19,6 +19,14 @@
     "claude-code"
   ],
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "files": [
     "dist",
     "extension",
@@ -38,7 +46,9 @@
     "prepublishOnly": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:arena": "vitest run tests/arena/benchmark.test.ts"
+    "test:unit": "vitest run tests/unit/core.test.ts",
+    "test:arena": "vitest run tests/arena/benchmark.test.ts",
+    "test:firefox": "vitest run tests/arena/firefox-bidi.test.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"

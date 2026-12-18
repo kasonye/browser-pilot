@@ -301,4 +301,43 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
     await session.observe({ somPath: fakeWebpPath });
     expect(detectImageMimeType(fs.readFileSync(fakeWebpPath), '.webp')).toBe('image/png');
   }, 20_000);
+
+  it('FX-12 (v1.0): Zero spurious retry in Closed Shadow DOM, ProseMirror, SVG/Icon naming, Password Redaction, Mid-Batch Semantic Target, Web-First Assert & Tab Close in Firefox BiDi', async () => {
+    const snap = await session.observe({ full: true });
+
+    // 1. Multi-root MutationObserver inside Closed Shadow DOM -> retried MUST be false!
+    const shadowOnceBtn = snap.nodes.find((n) => n.name === 'Increment Shadow Once')!;
+    expect(shadowOnceBtn).toBeDefined();
+    const onceRes = await session.act({ op: 'click', ref: shadowOnceBtn.ref });
+    expect(onceRes.ok).toBe(true);
+    expect(onceRes.causal.retried).toBe(false);
+    expect((await session.assert({ visibleText: 'SHADOW_COUNT:1' })).passed).toBe(true);
+
+    // 2. SVG <title> & Lucide icon button naming + form error + password masking
+    const svgArchive = snap.nodes.find((n) => n.role === 'button' && n.name === 'Archive Order')!;
+    expect(svgArchive).toBeDefined();
+    expect((await session.act({ op: 'click', ref: svgArchive.ref })).ok).toBe(true);
+    expect((await session.assert({ visibleText: 'ARCHIVED_BY_SVG_TITLE' })).passed).toBe(true);
+
+    const pwdNode = snap.nodes.find((n) => n.name === 'Vault Password')!;
+    const pwdRes = await session.act({ op: 'fill', ref: pwdNode.ref, value: 'FxVaultSecret88!' });
+    expect(pwdRes.ok).toBe(true);
+    expect(pwdRes.formatted).not.toContain('FxVaultSecret88!');
+
+    // 3. Mid-batch semantic `target` query + transient readyTimeoutMs in Gecko BiDi
+    const openDynBtn = snap.nodes.find((n) => n.name === 'Open Dynamic Confirm')!;
+    const dynBatch = await session.batch([
+      { op: 'click', ref: openDynBtn.ref },
+      { op: 'click', target: { role: 'button', name: 'Confirm Dynamic Action' } },
+    ]);
+    expect(dynBatch.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'DYN_BATCH_CONFIRMED' })).passed).toBe(true);
+
+    // 4. Tab open + tab close in Firefox BiDi
+    const tabsBefore = session.listTabs().length;
+    const nt = await session.newTab('about:blank');
+    expect(session.listTabs().length).toBe(tabsBefore + 1);
+    const ct = await session.closeTab(nt.index);
+    expect(ct.remainingTabs).toBe(tabsBefore);
+  }, 20_000);
 });

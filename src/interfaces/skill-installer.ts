@@ -32,18 +32,20 @@ ${cliCommand} attach --chrome
 ${cliCommand} attach --ext
 \`\`\`
 
-### 2. Observe Page & Set-of-Mark Visuals
+### 2. Observe Page, Filtered Snapshots, Clean & Set-of-Mark Visuals
 \`\`\`bash
 # Incremental or full semantic snapshot (occluded background elements are automatically filtered)
 ${cliCommand} obs --full
+${cliCommand} obs --interactive --viewport-only
 ${cliCommand} obs --find "Submit"
 ${cliCommand} obs --scroll-find "Row #999"
 ${cliCommand} obs --som ./artifacts/som-view.webp
+${cliCommand} obs --screenshot ./artifacts/clean-view.png --full-page
 \`\`\`
 
-### 3. Single Action, Combo Keys, Conditional Wait & Guarded Micro-Batch
+### 3. Single Action, Combo Keys, Auto-Ready Wait, Conditional Wait & Guarded Micro-Batch
 \`\`\`bash
-${cliCommand} act click e12
+${cliCommand} act click e12 --wait-ready 1000
 ${cliCommand} act click --x 320 --y 180
 ${cliCommand} act press "Control+K"
 ${cliCommand} act fill e5 "ORD-2026-0042" --submit
@@ -51,35 +53,40 @@ ${cliCommand} act select e8 "Approve"
 ${cliCommand} act upload e42 ./sample.pdf
 ${cliCommand} act wait --wait-text "Report Ready" --timeout 15000
 
-# Fast multi-step form execution with automatic circuit-breaker safety:
-${cliCommand} batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"}]'
+# Fast multi-step form execution (supports mid-batch semantic target queries for newly opened modals!):
+${cliCommand} batch '[{"op":"fill","ref":"e3","value":"admin"},{"op":"fill","ref":"e4","value":"secret"},{"op":"click","ref":"e5"},{"op":"click","target":{"role":"button","name":"Confirm"}}]'
 \`\`\`
 
-### 4. Assert, Fault Chaos Mocking, Emulation, Console/WS Inspection & Export Report
+### 4. Web-First Assert, Response Patching, Emulation, Cookies/Storage, HAR & Export Report
 \`\`\`bash
-# Assert UI state + zero API/Console errors + clean UI + downloaded file + perf budget
-${cliCommand} assert --visible "Saved Successfully" --no-errors --clean-ui --max-api-ms 1500 --max-cls 0.1
+# Web-first auto-wait assert (--timeout polls until conditions hold!) + perf budgets + clean UI
+${cliCommand} assert --visible "Saved Successfully" --timeout 5000 --no-errors --clean-ui --max-api-ms 1500 --max-cls 0.1 --max-lcp-ms 2500
 ${cliCommand} assert --downloaded "*.csv"
 
-# CSP-immune pixel-level visual baseline regression diff (with dynamic region masking!)
-${cliCommand} baseline save checkout-ui
-${cliCommand} assert --visual-match checkout-ui --mask e14,e18 --max-diff 0.5
+# CSP-immune perceptual YIQ + anti-aliased visual baseline diff (viewport, --visual-ref, or --full-page!)
+${cliCommand} baseline save checkout-ui --visual-ref e20
+${cliCommand} assert --visual-match checkout-ui --visual-ref e20 --mask e14,e18 --max-diff 0.5
 
-# Pre-arm confirm/prompt dialog policy (e.g. test Cancel or custom prompt input)
+# Pre-arm confirm/prompt dialog policy (one-shot or --persistent)
 ${cliCommand} dialog --dismiss
-${cliCommand} dialog --accept --prompt "Duplicate order"
+${cliCommand} dialog --accept --prompt "Duplicate order" --persistent
 
-# Scoped live network fault chaos & retry testing (--once auto-expires after 1 hit!)
+# Scoped live network fault chaos & Response-stage JSON patching
 ${cliCommand} mock "*/api/checkout" --status 503 --body '{"error":"Service Busy"}' --once
+${cliCommand} mock "*/api/profile" --stage response --patch '{"role":"admin"}'
 ${cliCommand} unmock all
 
-# 1-command responsive mobile / dark-mode / offline / timezone emulation
-${cliCommand} emulate --device mobile --color dark --timezone Asia/Tokyo
+# Multi-dimensional emulation (device, theme, network throttling, headers, geolocation, timezone)
+${cliCommand} emulate --device mobile --color dark --network slow-3g --timezone Asia/Tokyo --header "X-QA-Run: 1"
 
 ${cliCommand} net --anomalies
 ${cliCommand} net --req <reqId>
+${cliCommand} net --export-har ./reports/session.har
 ${cliCommand} console --level warn
 ${cliCommand} ws --last 20
+${cliCommand} cookies | ${cliCommand} storage --type local
+${cliCommand} tab-close 1
+${cliCommand} doctor
 ${cliCommand} report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
 ${cliCommand} close
 ${cliCommand} cleanup --tests-only

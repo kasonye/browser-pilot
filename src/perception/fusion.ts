@@ -3,18 +3,20 @@ import path from 'node:path';
 import type { CdpMultiplexer, CdpSession } from '../cdp/multiplexer.js';
 import { INPAGE_BUNDLE_SOURCE } from '../inpage/generated-bundle.js';
 import type { InPageScanPayload, RawProbedNode } from '../inpage/runtime.js';
+import type { ActionTargetQuery } from '../protocol/ipc.js';
 import type {
   ActionTrigger,
+  Rect,
   SemanticNode,
   SnapshotOptions,
   SnapshotResult,
 } from '../protocol/snapshot.js';
 import { BP_VERSION } from '../protocol/version.js';
 import { computeSnapshotDelta, formatSnapshotText } from './differ.js';
+import { cropPngBuffer } from './visual-diff.js';
 
 interface CdpDomSnapshotNode {
   backendNodeId: number;
-  paintOrder: number;
   frameId: string;
 }
 
@@ -30,6 +32,10 @@ export interface InternalNodeBinding {
   ref: string;
   bpId: number;
   cdpSessionId?: string;
+  /** Execution context ID when targeting a same-process cross-origin or sandboxed iframe */
+  contextId?: number;
+  /** Owner frameId in parent page when targeting a same-process cross-origin or sandboxed iframe */
+  crossOriginFrameId?: string;
   frameId: string;
   backendNodeId: number;
   node: SemanticNode;
@@ -38,8 +44,8 @@ export interface InternalNodeBinding {
 
 /**
  * 4-Way CDP Perception Fusion Engine:
- * Combines in-page framework/hit-test probe + CDP DOMSnapshot (backendNodeId + paintOrders)
- * + CDP Accessibility.getFullAXTree + Set-of-Mark visual grounding.
+ * Combines in-page framework/6-point Blink hit-test probe + CDP DOMSnapshot (backendNodeId + frame mapping)
+ * + CDP Accessibility.getFullAXTree + C++ DOMDebugger.getEventListeners + Set-of-Mark/Clean visual grounding.
  */
 export class PerceptionEngine {
   private nextRefCounter = 1;
@@ -48,6 +54,8 @@ export class PerceptionEngine {
   private readonly refToBinding = new Map<string, InternalNodeBinding>();
   /** Persistent fingerprint history enabling Semantic Ref Self-Healing across React unmount/remount */
   private readonly refFingerprints = new Map<string, NodeFingerprint>();
+  /** Cache of C++ listener triggers per ref so intermediate lightweight batch scans never drop known triggers */
+  private readonly knownCdpTriggersByRef = new Map<string, ActionTrigger[]>();
   private lastUrl = '';
   private lastNodes: SemanticNode[] = [];
 
@@ -63,12 +71,50 @@ export class PerceptionEngine {
     return this.lastNodes;
   }
 
-  async ensureInPageRuntime(pageSession: CdpSession): Promise<void> {
+  /**
+   * Resolves a semantic target query (e.g. { role: "button", name: "Confirm" }) against the latest snapshot.
+   * Enables Guarded Micro-Batches to interact with elements that mount dynamically mid-batch!
+   */
+  resolveSemanticTarget(query: ActionTargetQuery): InternalNodeBinding | undefined {
+    const candidates: InternalNodeBinding[] = [];
+    const roleQ = query.role?.trim().toLowerCase();
+    const tagQ = query.tag?.trim().toLowerCase();
+    const nameQ = query.name?.trim().toLowerCase();
+    const textQ = query.text?.trim().toLowerCase();
+    const placeholderQ = query.placeholder?.trim().toLowerCase();
+    const testIdQ = query.testId?.trim();
+
+    for (const binding of this.refToBinding.values()) {
+      const n = binding.node;
+      if (n.occluded) continue;
+      if (testIdQ && n.testId !== testIdQ) continue;
+      if (roleQ && n.role.toLowerCase() !== roleQ) continue;
+      if (tagQ && n.tag.toLowerCase() !== tagQ) continue;
+      if (placeholderQ && !(n.placeholder ?? '').toLowerCase().includes(placeholderQ)) continue;
+      if (nameQ && !n.name.toLowerCase().includes(nameQ)) continue;
+      if (textQ && !n.name.toLowerCase().includes(textQ) && !(n.value ?? '').toLowerCase().includes(textQ)) continue;
+      candidates.push(binding);
+    }
+
+    if (candidates.length === 0) return undefined;
+
+    // Prefer exact name match over substring match before applying nth
+    const exact = nameQ
+      ? candidates.filter((c) => c.node.name.trim().toLowerCase() === nameQ)
+      : [];
+    const pool = exact.length > 0 ? exact : candidates;
+    const idx = Math.max(0, query.nth ?? 0);
+    return pool[idx] ?? pool[0];
+  }
+
+  async ensureInPageRuntime(pageSession: CdpSession, contextId?: number): Promise<void> {
     if (!INPAGE_BUNDLE_SOURCE) return;
+    const ctxParam = contextId !== undefined ? { contextId } : {};
     const check = await pageSession
       .send<{ result?: { value?: boolean } }>('Runtime.evaluate', {
         expression: `window.__bp?.runtimeVersion === ${JSON.stringify(BP_VERSION)}`,
         returnByValue: true,
+        ...ctxParam,
       })
       .catch(() => ({ result: { value: false } }));
 
@@ -76,6 +122,7 @@ export class PerceptionEngine {
       await pageSession.send('Runtime.evaluate', {
         expression: INPAGE_BUNDLE_SOURCE,
         awaitPromise: false,
+        ...ctxParam,
       });
     }
   }
@@ -89,10 +136,10 @@ export class PerceptionEngine {
     options: SnapshotOptions = {}
   ): Promise<SnapshotResult> {
     const startTime = performance.now();
-    await this.ensureInPageRuntime(pageSession);
 
     // Optional virtual-scroll find: scroll container until target keyword mounts into DOM
     if (options.scrollToFind) {
+      await this.ensureInPageRuntime(pageSession);
       const scopeBinding = options.scopeRef ? this.getBinding(options.scopeRef) : undefined;
       await pageSession
         .send('Runtime.evaluate', {
@@ -108,14 +155,30 @@ export class PerceptionEngine {
       }
     }
 
-    // Step 1: Run In-Page Framework & 5-Point Hit-Test Probe first (stamps data-bp-id on candidates)
-    const probeEval = await pageSession.send<{ result?: { value?: InPageScanPayload } }>(
+    // Step 1: Single-RPC fast-path In-Page Framework & 6-Point Hit-Test Probe (auto-injects bundle only if absent/stale)
+    const inpageScanArg = JSON.stringify({
+      includeNonInteractiveText: options.includeNonInteractiveText !== false,
+      interactiveOnly: Boolean(options.interactiveOnly),
+      viewportOnly: Boolean(options.viewportOnly),
+    });
+    const fastScanExpr = `window.__bp?.runtimeVersion === ${JSON.stringify(BP_VERSION)} ? window.__bp.scan(${inpageScanArg}) : null`;
+    let probeEval = await pageSession.send<{ result?: { value?: InPageScanPayload | null } }>(
       'Runtime.evaluate',
       {
-        expression: `window.__bp.scan(${options.includeNonInteractiveText !== false})`,
+        expression: fastScanExpr,
         returnByValue: true,
       }
     );
+    if (!probeEval.result?.value) {
+      await this.ensureInPageRuntime(pageSession);
+      probeEval = await pageSession.send<{ result?: { value?: InPageScanPayload | null } }>(
+        'Runtime.evaluate',
+        {
+          expression: `window.__bp.scan(${inpageScanArg})`,
+          returnByValue: true,
+        }
+      );
+    }
 
     const probeData: InPageScanPayload = probeEval.result?.value ?? {
       url: pageSession.targetInfo?.url ?? 'about:blank',
@@ -133,21 +196,61 @@ export class PerceptionEngine {
     if (this.lastUrl && this.bpKeyToRef.size > 4000) {
       this.bpKeyToRef.clear();
       this.refFingerprints.clear();
+      this.knownCdpTriggersByRef.clear();
     } else if (this.lastUrl) {
       try {
         if (new URL(probeData.url).origin !== new URL(this.lastUrl).origin) {
           this.bpKeyToRef.clear();
           this.refFingerprints.clear();
+          this.knownCdpTriggersByRef.clear();
         }
       } catch {
         // ignore non-standard URLs like about:blank
       }
     }
 
-    // Step 2: Parallel CDP DOMSnapshot (zero wasted computedStyles/paintOrder!), AXTree & C++ DOMDebugger.getEventListeners.
-    // Skipped on Firefox BiDi; intermediate lightweight batch scans skip heavy AXTree & C++ listener sweeps!
+    // Step 2: Parallel CDP DOMSnapshot, AXTree, C++ listeners AND cross-origin remote iframe scans!
+    // Overlapping remote iframe scans with DOMSnapshot/AXTree cuts cross-origin scan overhead to ~0ms.
+    const remoteOutNodes: SemanticNode[] = [];
+    const remoteOutBindings: InternalNodeBinding[] = [];
+    const oopFrameSessions = mux.getChildFrameSessions(pageSession.sessionId);
+    const scannedOopFrameIds = new Set<string>(
+      oopFrameSessions.map((cs) => cs.targetInfo?.targetId).filter((id): id is string => Boolean(id))
+    );
+
+    const scanRemoteFramesTask = async (): Promise<void> => {
+      const tasks: Array<Promise<void>> = oopFrameSessions.map((childSession) =>
+        this.scanOopChildFrame(pageSession, childSession, remoteOutNodes, remoteOutBindings, inpageScanArg)
+      );
+      if (!mux.isBiDi) {
+        tasks.push(
+          pageSession
+            .send<{ frameTree?: any }>('Page.getFrameTree', undefined, 2000)
+            .catch(() => null)
+            .then((ft) => {
+              if (ft?.frameTree) {
+                return this.scanSameProcessCrossOriginFrames(
+                  pageSession,
+                  ft.frameTree,
+                  scannedOopFrameIds,
+                  remoteOutNodes,
+                  remoteOutBindings,
+                  inpageScanArg
+                );
+              }
+            })
+        );
+      }
+      if (tasks.length > 0) await Promise.all(tasks);
+    };
+
     const [domSnapRes, axTreeRes, cdpListenersMap] = mux.isBiDi
-      ? [null, { nodes: [] }, new Map<number, Set<ActionTrigger>>()]
+      ? await Promise.all([
+          Promise.resolve(null),
+          Promise.resolve({ nodes: [] }),
+          Promise.resolve(new Map<number, Set<ActionTrigger>>()),
+          scanRemoteFramesTask(),
+        ])
       : options.lightweight
         ? await Promise.all([
             pageSession
@@ -159,6 +262,7 @@ export class PerceptionEngine {
               .catch(() => null),
             Promise.resolve({ nodes: [] }),
             Promise.resolve(new Map<number, Set<ActionTrigger>>()),
+            scanRemoteFramesTask(),
           ])
         : await Promise.all([
             pageSession
@@ -170,9 +274,10 @@ export class PerceptionEngine {
               .catch(() => null),
             pageSession.send<{ nodes?: any[] }>('Accessibility.getFullAXTree').catch(() => ({ nodes: [] })),
             this.collectCdpSubtreeListeners(pageSession),
+            scanRemoteFramesTask(),
           ]);
 
-    // Map data-bp-id -> { backendNodeId, paintOrder, frameId } & propagate TBODY/TABLE delegated dblclick!
+    // Map data-bp-id -> { backendNodeId, frameId } & propagate TBODY/TABLE delegated dblclick!
     const bpIdToCdp = new Map<number, CdpDomSnapshotNode>();
     const delegatedRowBackendIds = new Map<number, Set<ActionTrigger>>();
     if (domSnapRes && Array.isArray(domSnapRes.documents) && Array.isArray(domSnapRes.strings)) {
@@ -231,14 +336,6 @@ export class PerceptionEngine {
           }
         }
 
-        // Build nodeIndex -> paintOrder lookup from doc.layout
-        const nodeIdxToPaint = new Map<number, number>();
-        const layoutNodeIndices: number[] = doc.layout?.nodeIndex ?? [];
-        const paintOrders: number[] = doc.layout?.paintOrders ?? [];
-        for (let i = 0; i < layoutNodeIndices.length; i++) {
-          nodeIdxToPaint.set(layoutNodeIndices[i], paintOrders[i] ?? 0);
-        }
-
         for (let nodeIdx = 0; nodeIdx < attrsList.length; nodeIdx++) {
           const flatAttrs = attrsList[nodeIdx];
           if (!flatAttrs || flatAttrs.length === 0) continue;
@@ -248,7 +345,6 @@ export class PerceptionEngine {
               if (bpIdNum > 0) {
                 bpIdToCdp.set(bpIdNum, {
                   backendNodeId: backendIds[nodeIdx] ?? 0,
-                  paintOrder: nodeIdxToPaint.get(nodeIdx) ?? 0,
                   frameId,
                 });
               }
@@ -302,7 +398,6 @@ export class PerceptionEngine {
       return ref;
     };
 
-    // Pre-assign refs so parentBpId and occludedByBpId resolve cleanly
     for (const raw of probeData.nodes) {
       assignRef(sessionKey, raw.bpId);
     }
@@ -334,16 +429,35 @@ export class PerceptionEngine {
       }
 
       const mergedTriggerSet = new Set<ActionTrigger>(raw.triggers ?? []);
-      if (backendNodeId > 0) {
+      if (options.lightweight) {
+        // Preserve previously known C++ listener triggers during lightweight batch scans to avoid false delta churn!
+        const cached = this.knownCdpTriggersByRef.get(ref);
+        if (cached) {
+          for (const t of cached) mergedTriggerSet.add(t);
+        }
+      } else if (backendNodeId > 0) {
+        const discoveredCdp: ActionTrigger[] = [];
         const directCdpTriggers = cdpListenersMap.get(backendNodeId);
         if (directCdpTriggers) {
-          for (const t of directCdpTriggers) mergedTriggerSet.add(t);
+          for (const t of directCdpTriggers) {
+            mergedTriggerSet.add(t);
+            discoveredCdp.push(t);
+          }
         }
         const inheritedCdpTriggers = delegatedRowBackendIds.get(backendNodeId);
         if (inheritedCdpTriggers) {
-          for (const t of inheritedCdpTriggers) mergedTriggerSet.add(t);
+          for (const t of inheritedCdpTriggers) {
+            mergedTriggerSet.add(t);
+            discoveredCdp.push(t);
+          }
+        }
+        if (discoveredCdp.length > 0) {
+          this.knownCdpTriggersByRef.set(ref, discoveredCdp);
+        } else {
+          this.knownCdpTriggersByRef.delete(ref);
         }
       }
+
       const finalTriggers = Array.from(mergedTriggerSet);
       const finalInteractive = raw.interactive || finalTriggers.length > 0;
       const finalInteractiveSource =
@@ -360,6 +474,7 @@ export class PerceptionEngine {
         finalValue ?? '',
         JSON.stringify(states),
         finalTriggers.join(','),
+        raw.errorMessage ?? '',
         raw.occluded ? 'occ' : 'vis',
       ].join('|');
 
@@ -370,6 +485,7 @@ export class PerceptionEngine {
       const semanticNode: SemanticNode = {
         ref,
         frameId: cdpMeta?.frameId ?? 'main',
+        ...(raw.framePath ? { framePath: raw.framePath } : {}),
         cdpSessionId: pageSession.sessionId,
         backendNodeId,
         tag: raw.tag,
@@ -382,13 +498,14 @@ export class PerceptionEngine {
         value: finalValue,
         placeholder: raw.placeholder,
         description: raw.description ?? axMeta?.description,
+        ...(raw.errorMessage ? { errorMessage: raw.errorMessage } : {}),
         interactive: finalInteractive,
         interactiveSource: finalInteractiveSource,
         ...(finalTriggers.length > 0 ? { triggers: finalTriggers } : {}),
         box: raw.rect,
         safePoint: raw.safePoint,
         inViewport: raw.inViewport,
-        paintOrder: cdpMeta?.paintOrder ?? 0,
+        paintOrder: 0,
         occluded: raw.occluded,
         occludedBy,
         states,
@@ -420,16 +537,27 @@ export class PerceptionEngine {
       this.refFingerprints.set(ref, fingerprint);
     }
 
-    // Also scan Out-Of-Process cross-origin iframes strictly scoped to THIS active pageSession
-    const oopFrameSessions = mux.getChildFrameSessions(pageSession.sessionId);
-    for (const childSession of oopFrameSessions) {
-      await this.scanOopChildFrame(pageSession, childSession, semanticNodes);
+    // Append already-fetched Out-Of-Process & same-process cross-origin iframe nodes & bindings
+    if (remoteOutNodes.length > 0) {
+      semanticNodes.push(...remoteOutNodes);
+      for (const b of remoteOutBindings) {
+        this.refToBinding.set(b.ref, b);
+        this.refFingerprints.set(b.ref, b.fingerprint);
+      }
     }
 
-    // Optional Step 4: Set-of-Mark (SoM) Visual Annotated Screenshot
+    // Optional Step 4: Set-of-Mark (SoM) Visual Annotated Screenshot OR Clean Screenshot
     let somImagePath: string | undefined;
     if (options.somPath) {
       somImagePath = await this.captureSomScreenshot(pageSession, semanticNodes, options.somPath);
+    }
+
+    let screenshotPath: string | undefined;
+    if (options.screenshotPath) {
+      screenshotPath = await this.captureCleanScreenshot(pageSession, options.screenshotPath, {
+        fullPage: options.fullPage,
+        screenshotRef: options.screenshotRef,
+      });
     }
 
     const visibleInteractiveCount = semanticNodes.filter((n) => n.interactive && !n.occluded).length;
@@ -438,7 +566,13 @@ export class PerceptionEngine {
     const focusedRef = probeData.focusedBpId ? bpIdToRefLocal.get(probeData.focusedBpId) : undefined;
 
     const isSameUrl = this.lastUrl === probeData.url && this.lastNodes.length > 0;
-    let useDelta = !options.full && !options.find && !options.scopeRef && isSameUrl;
+    let useDelta =
+      !options.full &&
+      !options.find &&
+      !options.scopeRef &&
+      !options.interactiveOnly &&
+      !options.viewportOnly &&
+      isSameUrl;
     let delta = useDelta ? computeSnapshotDelta(this.lastNodes, semanticNodes) : undefined;
 
     // Auto-promote huge SPA in-page view swaps (>60% churn & >40 changes) to Full mode for cleaner spatial reading
@@ -479,6 +613,7 @@ export class PerceptionEngine {
       perfMetrics: probeData.perfMetrics,
       delta,
       somImagePath,
+      screenshotPath,
     };
 
     return {
@@ -564,7 +699,6 @@ export class PerceptionEngine {
     if (!fp) return undefined;
 
     await this.captureSnapshot(mux, pageSession, { full: true });
-    // If captureSnapshot already recovered exact ref, return it
     const direct = this.refToBinding.get(staleRef);
     if (direct && !direct.node.occluded) return direct;
 
@@ -582,7 +716,6 @@ export class PerceptionEngine {
 
     if (!matched) return undefined;
 
-    // Alias staleRef onto the newly mounted binding so caller & batch steps continue seamlessly!
     const healedBinding: InternalNodeBinding = {
       ...matched,
       ref: staleRef,
@@ -592,54 +725,109 @@ export class PerceptionEngine {
     return healedBinding;
   }
 
-  public async resolveOopIframeOffset(
+  public async scrollFrameOwnerIntoView(
     parentPageSession: CdpSession,
-    childSession: CdpSession
-  ): Promise<{ x: number; y: number } | null> {
-    const frameTargetId = childSession.targetInfo?.targetId;
-    const childUrl = childSession.targetInfo?.url ?? '';
-
-    // Fast reject: if child iframe explicitly belongs to a different page session, do NOT leak it into this tab!
-    if (
-      childSession.parentSessionId &&
-      parentPageSession.sessionId &&
-      childSession.parentSessionId !== parentPageSession.sessionId
-    ) {
-      return null;
-    }
-
-    // Strategy 1: CDP DOM.getFrameOwner -> DOM.getBoxModel (exact content quad in top-level viewport)
-    if (frameTargetId) {
+    frameId?: string,
+    frameUrl?: string
+  ): Promise<boolean> {
+    if (frameId) {
       const owner = await parentPageSession
-        .send<{ backendNodeId?: number }>('DOM.getFrameOwner', { frameId: frameTargetId }, 1500)
+        .send<{ backendNodeId?: number }>('DOM.getFrameOwner', { frameId }, 1500)
         .catch(() => null);
       if (owner?.backendNodeId) {
-        const boxModel = await parentPageSession
-          .send<{ model?: { content?: number[] } }>(
-            'DOM.getBoxModel',
-            { backendNodeId: owner.backendNodeId },
-            1500
-          )
-          .catch(() => null);
+        await parentPageSession
+          .send('DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.backendNodeId }, 1500)
+          .catch(() => {});
+        return true;
+      }
+    }
+    if (frameUrl) {
+      const scrolled = await parentPageSession
+        .send<{ result?: { value?: boolean } }>(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              const iframes = Array.from(document.querySelectorAll('iframe'));
+              const found = iframes.find(f => f.src && (${JSON.stringify(frameUrl)}.startsWith(f.src) || f.src.startsWith(${JSON.stringify(frameUrl)})));
+              if (!found) return false;
+              const r = found.getBoundingClientRect();
+              if (r.top < 0 || r.bottom > window.innerHeight || r.left < 0 || r.right > window.innerWidth) {
+                found.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                return true;
+              }
+              return false;
+            })()`,
+            returnByValue: true,
+          },
+          1500
+        )
+        .catch(() => null);
+      return Boolean(scrolled?.result?.value);
+    }
+    return false;
+  }
+
+  public async resolveFrameOwnerOffset(
+    parentPageSession: CdpSession,
+    frameId?: string,
+    frameUrl?: string
+  ): Promise<{ x: number; y: number; selector?: string } | null> {
+    // Strategy 1: CDP DOM.getFrameOwner -> DOM.getBoxModel + DOM.describeNode for Playwright frameLocator selector!
+    if (frameId) {
+      const owner = await parentPageSession
+        .send<{ backendNodeId?: number }>('DOM.getFrameOwner', { frameId }, 1500)
+        .catch(() => null);
+      if (owner?.backendNodeId) {
+        const [boxModel, desc] = await Promise.all([
+          parentPageSession
+            .send<{ model?: { content?: number[] } }>(
+              'DOM.getBoxModel',
+              { backendNodeId: owner.backendNodeId },
+              1500
+            )
+            .catch(() => null),
+          parentPageSession
+            .send<{ node?: { attributes?: string[] } }>(
+              'DOM.describeNode',
+              { backendNodeId: owner.backendNodeId },
+              1500
+            )
+            .catch(() => null),
+        ]);
         const contentQuad = boxModel?.model?.content;
         if (Array.isArray(contentQuad) && contentQuad.length >= 2) {
-          return { x: contentQuad[0], y: contentQuad[1] };
+          let selector: string | undefined;
+          const attrs = desc?.node?.attributes ?? [];
+          for (let i = 0; i < attrs.length; i += 2) {
+            if (attrs[i] === 'id' && attrs[i + 1]) {
+              selector = `iframe[id="${attrs[i + 1].replace(/"/g, '\\"')}"]`;
+              break;
+            }
+            if (attrs[i] === 'name' && attrs[i + 1]) {
+              selector = `iframe[name="${attrs[i + 1].replace(/"/g, '\\"')}"]`;
+            }
+          }
+          if (!selector && frameUrl) {
+            selector = `iframe[src="${frameUrl.replace(/"/g, '\\"')}"]`;
+          }
+          return { x: contentQuad[0], y: contentQuad[1], selector };
         }
       }
     }
 
     // Strategy 2: Match <iframe> element src inside parent document
-    if (childUrl) {
+    if (frameUrl) {
       const rectEval = await parentPageSession
-        .send<{ result?: { value?: { x: number; y: number } | null } }>(
+        .send<{ result?: { value?: { x: number; y: number; selector?: string } | null } }>(
           'Runtime.evaluate',
           {
             expression: `(() => {
               const iframes = Array.from(document.querySelectorAll('iframe'));
-              const found = iframes.find(f => f.src && (${JSON.stringify(childUrl)}.startsWith(f.src) || f.src.startsWith(${JSON.stringify(childUrl)})));
+              const found = iframes.find(f => f.src && (${JSON.stringify(frameUrl)}.startsWith(f.src) || f.src.startsWith(${JSON.stringify(frameUrl)})));
               if (!found) return null;
               const r = found.getBoundingClientRect();
-              return { x: r.left + found.clientLeft, y: r.top + found.clientTop };
+              const sel = found.id ? 'iframe[id="' + found.id + '"]' : found.name ? 'iframe[name="' + found.name + '"]' : 'iframe[src="' + found.getAttribute('src') + '"]';
+              return { x: r.left + found.clientLeft, y: r.top + found.clientTop, selector: sel };
             })()`,
             returnByValue: true,
           },
@@ -651,107 +839,290 @@ export class PerceptionEngine {
       }
     }
 
-    // Neither owner frame nor matching <iframe src> exists in parentPageSession -> belongs to another tab!
     return null;
+  }
+
+  public async resolveOopIframeOffset(
+    parentPageSession: CdpSession,
+    childSession: CdpSession
+  ): Promise<{ x: number; y: number; selector?: string } | null> {
+    if (
+      childSession.parentSessionId &&
+      parentPageSession.sessionId &&
+      childSession.parentSessionId !== parentPageSession.sessionId
+    ) {
+      return null;
+    }
+    return this.resolveFrameOwnerOffset(
+      parentPageSession,
+      childSession.targetInfo?.targetId,
+      childSession.targetInfo?.url
+    );
+  }
+
+  /**
+   * Pierces same-site cross-origin iframes (e.g. billing.corp.com inside app.corp.com, or localhost:p2 inside localhost:p1)
+   * and sandboxed iframes that Chromium keeps inside the same renderer process (no OOPIF target) yet blocks from JS contentDocument!
+   */
+  private async scanSameProcessCrossOriginFrames(
+    pageSession: CdpSession,
+    rootTree: any,
+    scannedOopFrameIds: Set<string>,
+    outNodes: SemanticNode[],
+    outBindings: InternalNodeBinding[],
+    inpageScanArg: string
+  ): Promise<void> {
+    if (!rootTree?.frame || !Array.isArray(rootTree.childFrames) || rootTree.childFrames.length === 0) {
+      return;
+    }
+
+    const mainOrigin: string = rootTree.frame.securityOrigin ?? '';
+    const fastScanExpr = `window.__bp?.runtimeVersion === ${JSON.stringify(BP_VERSION)} ? window.__bp.scan(${inpageScanArg}) : null`;
+
+    const visitChildren = async (children: any[], ancestorSelectors: string[]) => {
+      await Promise.all(
+        children.map(async (child) => {
+          const frame = child?.frame;
+          if (!frame?.id || scannedOopFrameIds.has(frame.id)) return;
+
+          const childOrigin: string = frame.securityOrigin ?? '';
+          const childUrl: string = frame.url ?? '';
+          const isBlankSameOrigin =
+            (!childUrl || childUrl === 'about:blank' || childUrl === 'about:srcdoc') &&
+            childOrigin === mainOrigin;
+          const isCrossOriginOrSandboxed =
+            !isBlankSameOrigin &&
+            childOrigin !== '' &&
+            (childOrigin !== mainOrigin || childOrigin === 'null');
+
+          let nextAncestors = ancestorSelectors;
+          if (isCrossOriginOrSandboxed) {
+            try {
+              const offset = await this.resolveFrameOwnerOffset(pageSession, frame.id, childUrl);
+              if (offset) {
+                if (offset.selector) nextAncestors = [...ancestorSelectors, offset.selector];
+                let contextId = pageSession.getDefaultContextId(frame.id);
+                if (contextId === undefined) {
+                  const isolated = await pageSession
+                    .send<{ executionContextId?: number }>('Page.createIsolatedWorld', {
+                      frameId: frame.id,
+                      worldName: '__bp_xo__',
+                      grantUniveralAccess: false,
+                    })
+                    .catch(() => null);
+                  contextId = isolated?.executionContextId;
+                }
+                if (contextId !== undefined) {
+                  let evalRes = await pageSession.send<{ result?: { value?: InPageScanPayload | null } }>(
+                    'Runtime.evaluate',
+                    {
+                      contextId,
+                      expression: fastScanExpr,
+                      returnByValue: true,
+                    },
+                    4000
+                  );
+                  if (!evalRes.result?.value) {
+                    await this.ensureInPageRuntime(pageSession, contextId);
+                    evalRes = await pageSession.send<{ result?: { value?: InPageScanPayload | null } }>(
+                      'Runtime.evaluate',
+                      {
+                        contextId,
+                        expression: `window.__bp.scan(${inpageScanArg})`,
+                        returnByValue: true,
+                      },
+                      4000
+                    );
+                  }
+                  const payload = evalRes.result?.value;
+                  if (payload && payload.nodes.length > 0) {
+                    this.ingestRemoteFrameNodes({
+                      payload,
+                      mapKeyPrefix: `xo:${frame.id}`,
+                      frameId: frame.id,
+                      cdpSessionId: pageSession.sessionId,
+                      contextId,
+                      crossOriginFrameId: frame.id,
+                      offset,
+                      ancestorFramePath: ancestorSelectors,
+                      outNodes,
+                      outBindings,
+                    });
+                  }
+                }
+              }
+            } catch {
+              // ignore detached/navigating cross-origin child frame
+            }
+          }
+
+          if (Array.isArray(child.childFrames) && child.childFrames.length > 0) {
+            await visitChildren(child.childFrames, nextAncestors);
+          }
+        })
+      );
+    };
+
+    await visitChildren(rootTree.childFrames, []);
+  }
+
+  private ingestRemoteFrameNodes(args: {
+    payload: InPageScanPayload;
+    mapKeyPrefix: string;
+    frameId: string;
+    cdpSessionId?: string;
+    contextId?: number;
+    crossOriginFrameId?: string;
+    offset: { x: number; y: number; selector?: string };
+    ancestorFramePath?: string[];
+    outNodes: SemanticNode[];
+    outBindings: InternalNodeBinding[];
+  }): void {
+    const {
+      payload,
+      mapKeyPrefix,
+      frameId,
+      cdpSessionId,
+      contextId,
+      crossOriginFrameId,
+      offset,
+      ancestorFramePath = [],
+      outNodes,
+      outBindings,
+    } = args;
+    const roleNameCounts = new Map<string, number>();
+
+    for (const raw of payload.nodes) {
+      const mapKey = `${mapKeyPrefix}:${raw.bpId}`;
+      let ref = this.bpKeyToRef.get(mapKey);
+      if (!ref) {
+        ref = `e${this.nextRefCounter++}`;
+        this.bpKeyToRef.set(mapKey, ref);
+      }
+      const adjustedBox = {
+        x: Math.round((raw.rect.x + offset.x) * 10) / 10,
+        y: Math.round((raw.rect.y + offset.y) * 10) / 10,
+        width: raw.rect.width,
+        height: raw.rect.height,
+      };
+      const adjustedSafePoint = raw.safePoint
+        ? {
+            x: Math.round((raw.safePoint.x + offset.x) * 10) / 10,
+            y: Math.round((raw.safePoint.y + offset.y) * 10) / 10,
+          }
+        : undefined;
+
+      const rnKey = `${raw.inferredRole}::${raw.name}::${raw.tag}`;
+      const ordinal = roleNameCounts.get(rnKey) ?? 0;
+      roleNameCounts.set(rnKey, ordinal + 1);
+      const fingerprint: NodeFingerprint = {
+        role: raw.inferredRole,
+        name: raw.name,
+        tag: raw.tag,
+        placeholder: raw.placeholder,
+        ordinal,
+      };
+
+      const prefixPath = offset.selector
+        ? [...ancestorFramePath, offset.selector]
+        : ancestorFramePath;
+      const mergedFramePath =
+        prefixPath.length > 0 || (raw.framePath && raw.framePath.length > 0)
+          ? [...prefixPath, ...(raw.framePath ?? [])]
+          : undefined;
+
+      const node: SemanticNode = {
+        ref,
+        frameId,
+        ...(mergedFramePath ? { framePath: mergedFramePath } : {}),
+        cdpSessionId,
+        backendNodeId: 0,
+        tag: raw.tag,
+        inputType: raw.inputType,
+        domId: raw.domId,
+        testId: raw.testId,
+        ordinal,
+        role: raw.inferredRole,
+        name: raw.name,
+        value: raw.value,
+        placeholder: raw.placeholder,
+        description: raw.description,
+        ...(raw.errorMessage ? { errorMessage: raw.errorMessage } : {}),
+        interactive: raw.interactive || Boolean(raw.triggers && raw.triggers.length > 0),
+        interactiveSource: raw.interactiveSource,
+        ...(raw.triggers && raw.triggers.length > 0 ? { triggers: raw.triggers } : {}),
+        box: adjustedBox,
+        safePoint: adjustedSafePoint,
+        inViewport: raw.inViewport,
+        paintOrder: 0,
+        occluded: Boolean(raw.occluded),
+        occludedBy: raw.occludedByDesc,
+        states: raw.states,
+        depth: raw.depth + 1,
+        scrollable: raw.scrollable,
+        signature: `${raw.inferredRole}|${raw.name}|${raw.value ?? ''}|${JSON.stringify(raw.states)}|${(raw.triggers ?? []).join(',')}|${raw.errorMessage ?? ''}|${raw.occluded ? 'occ' : 'vis'}`,
+      };
+      outNodes.push(node);
+      const binding: InternalNodeBinding = {
+        ref,
+        bpId: raw.bpId,
+        cdpSessionId,
+        ...(contextId !== undefined ? { contextId } : {}),
+        ...(crossOriginFrameId ? { crossOriginFrameId } : {}),
+        frameId: node.frameId,
+        backendNodeId: 0,
+        node,
+        fingerprint,
+      };
+      outBindings.push(binding);
+    }
   }
 
   private async scanOopChildFrame(
     parentPageSession: CdpSession,
     childSession: CdpSession,
-    outNodes: SemanticNode[]
+    outNodes: SemanticNode[],
+    outBindings: InternalNodeBinding[],
+    inpageScanArg: string
   ): Promise<void> {
     try {
-      const offset = await this.resolveOopIframeOffset(parentPageSession, childSession);
+      const fastScanExpr = `window.__bp?.runtimeVersion === ${JSON.stringify(BP_VERSION)} ? window.__bp.scan(${inpageScanArg}) : null`;
+      const [offset, firstEval] = await Promise.all([
+        this.resolveOopIframeOffset(parentPageSession, childSession),
+        childSession
+          .send<{ result?: { value?: InPageScanPayload | null } }>(
+            'Runtime.evaluate',
+            { expression: fastScanExpr, returnByValue: true },
+            4000
+          )
+          .catch(() => null),
+      ]);
       if (!offset) return;
 
-      await this.ensureInPageRuntime(childSession);
-      const evalRes = await childSession.send<{ result?: { value?: InPageScanPayload } }>(
-        'Runtime.evaluate',
-        {
-          expression: 'window.__bp.scan(true)',
-          returnByValue: true,
-        },
-        4000
-      );
-      const payload = evalRes.result?.value;
+      let payload = firstEval?.result?.value ?? null;
+      if (!payload) {
+        await this.ensureInPageRuntime(childSession);
+        const evalRes = await childSession.send<{ result?: { value?: InPageScanPayload | null } }>(
+          'Runtime.evaluate',
+          {
+            expression: `window.__bp.scan(${inpageScanArg})`,
+            returnByValue: true,
+          },
+          4000
+        );
+        payload = evalRes.result?.value ?? null;
+      }
       if (!payload || payload.nodes.length === 0) return;
 
-      const sKey = childSession.sessionId ?? 'oop';
-      const roleNameCounts = new Map<string, number>();
-
-      for (const raw of payload.nodes) {
-        const mapKey = `${sKey}:${raw.bpId}`;
-        let ref = this.bpKeyToRef.get(mapKey);
-        if (!ref) {
-          ref = `e${this.nextRefCounter++}`;
-          this.bpKeyToRef.set(mapKey, ref);
-        }
-        const adjustedBox = {
-          x: Math.round((raw.rect.x + offset.x) * 10) / 10,
-          y: Math.round((raw.rect.y + offset.y) * 10) / 10,
-          width: raw.rect.width,
-          height: raw.rect.height,
-        };
-        const adjustedSafePoint = raw.safePoint
-          ? {
-              x: Math.round((raw.safePoint.x + offset.x) * 10) / 10,
-              y: Math.round((raw.safePoint.y + offset.y) * 10) / 10,
-            }
-          : undefined;
-
-        const rnKey = `${raw.inferredRole}::${raw.name}::${raw.tag}`;
-        const ordinal = roleNameCounts.get(rnKey) ?? 0;
-        roleNameCounts.set(rnKey, ordinal + 1);
-        const fingerprint: NodeFingerprint = {
-          role: raw.inferredRole,
-          name: raw.name,
-          tag: raw.tag,
-          placeholder: raw.placeholder,
-          ordinal,
-        };
-
-        const node: SemanticNode = {
-          ref,
-          frameId: childSession.targetInfo?.targetId ?? 'oop-iframe',
-          cdpSessionId: childSession.sessionId,
-          backendNodeId: 0,
-          tag: raw.tag,
-          inputType: raw.inputType,
-          domId: raw.domId,
-          testId: raw.testId,
-          ordinal,
-          role: raw.inferredRole,
-          name: raw.name,
-          value: raw.value,
-          placeholder: raw.placeholder,
-          description: raw.description,
-          interactive: raw.interactive || Boolean(raw.triggers && raw.triggers.length > 0),
-          interactiveSource: raw.interactiveSource,
-          ...(raw.triggers && raw.triggers.length > 0 ? { triggers: raw.triggers } : {}),
-          box: adjustedBox,
-          safePoint: adjustedSafePoint,
-          inViewport: raw.inViewport,
-          paintOrder: 0,
-          occluded: Boolean(raw.occluded),
-          occludedBy: raw.occludedByDesc,
-          states: raw.states,
-          depth: raw.depth + 1,
-          scrollable: raw.scrollable,
-          signature: `${raw.inferredRole}|${raw.name}|${raw.value ?? ''}|${JSON.stringify(raw.states)}|${(raw.triggers ?? []).join(',')}|${raw.occluded ? 'occ' : 'vis'}`,
-        };
-        outNodes.push(node);
-        const binding: InternalNodeBinding = {
-          ref,
-          bpId: raw.bpId,
-          cdpSessionId: childSession.sessionId,
-          frameId: node.frameId,
-          backendNodeId: 0,
-          node,
-          fingerprint,
-        };
-        this.refToBinding.set(ref, binding);
-        this.refFingerprints.set(ref, fingerprint);
-      }
+      this.ingestRemoteFrameNodes({
+        payload,
+        mapKeyPrefix: childSession.sessionId ?? 'oop',
+        frameId: childSession.targetInfo?.targetId ?? 'oop-iframe',
+        cdpSessionId: childSession.sessionId,
+        offset,
+        outNodes,
+        outBindings,
+      });
     } catch {
       // ignore detached transient iframe
     }
@@ -809,6 +1180,79 @@ export class PerceptionEngine {
         .send('Runtime.evaluate', {
           expression: 'window.__bp.clearSomOverlay(); window.__bp.setHudVisibility(true)',
         })
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * Captures a clean visual screenshot (NO SoM overlay boxes, HUD hidden),
+   * supporting viewport, full-page (`fullPage`), and element-scoped (`screenshotRef`) captures!
+   */
+  public async captureCleanScreenshot(
+    pageSession: CdpSession,
+    outPath: string,
+    opts?: { fullPage?: boolean; screenshotRef?: string }
+  ): Promise<string> {
+    const absPath = path.resolve(outPath);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+
+    await pageSession
+      .send('Runtime.evaluate', { expression: 'window.__bp?.clearSomOverlay(); window.__bp?.setHudVisibility(false)' })
+      .catch(() => {});
+
+    try {
+      const ext = path.extname(absPath).toLowerCase();
+      const wantsCrop = Boolean(opts?.screenshotRef);
+      const format = wantsCrop || ext === '.png' ? 'png' : ext === '.jpg' || ext === '.jpeg' ? 'jpeg' : 'webp';
+
+      let targetRect: Rect | undefined;
+      let dpr = 1;
+      if (opts?.screenshotRef) {
+        const binding = this.getBinding(opts.screenshotRef);
+        if (binding) {
+          // Ensure target element is scrolled inside the viewport before capturing & cropping!
+          await pageSession
+            .send('Runtime.evaluate', {
+              expression: `window.__bp?.scrollElementIntoSafeView(${binding.bpId})`,
+              returnByValue: true,
+            })
+            .catch(() => null);
+          const liveEval = await pageSession
+            .send<{ result?: { value?: { rect: Rect | null; dpr: number } } }>('Runtime.evaluate', {
+              expression: `({ rect: window.__bp?.getLiveRects([${binding.bpId}])?.[0] ?? null, dpr: window.devicePixelRatio || 1 })`,
+              returnByValue: true,
+            })
+            .catch(() => null);
+          dpr = Number(liveEval?.result?.value?.dpr) || 1;
+          targetRect = liveEval?.result?.value?.rect ?? binding.node.box;
+        }
+      }
+
+      const shot = await pageSession.send<{ data: string }>('Page.captureScreenshot', {
+        format,
+        ...(format !== 'png' ? { quality: 86 } : {}),
+        ...(opts?.fullPage && !wantsCrop ? { captureBeyondViewport: true } : {}),
+      });
+
+      let buf: Buffer = Buffer.from(shot.data, 'base64');
+      if (wantsCrop && targetRect && targetRect.width >= 2 && targetRect.height >= 2) {
+        try {
+          buf = cropPngBuffer(buf, {
+            x: targetRect.x * dpr,
+            y: targetRect.y * dpr,
+            width: targetRect.width * dpr,
+            height: targetRect.height * dpr,
+          });
+        } catch {
+          // fallback to full viewport image if crop fails on non-PNG format
+        }
+      }
+
+      fs.writeFileSync(absPath, buf);
+      return absPath;
+    } finally {
+      await pageSession
+        .send('Runtime.evaluate', { expression: 'window.__bp?.setHudVisibility(true)' })
         .catch(() => {});
     }
   }
