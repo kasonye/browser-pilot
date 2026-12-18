@@ -3,14 +3,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
 import { parseKeyCombo } from '../../src/actuation/actuator.js';
-import { deserializeBiDiValue } from '../../src/bidi/bidi-bridge.js';
+import { classifyBiDiResourceType, deserializeBiDiValue } from '../../src/bidi/bidi-bridge.js';
 import { buildScopedFetchPatterns } from '../../src/causal/mocker.js';
 import { synthesizePlaywrightLocator, TrajectoryReporter } from '../../src/causal/reporter.js';
-import { redactHeaders, TelemetryMonitor } from '../../src/causal/telemetry.js';
+import { redactHeaders, redactSensitiveBody, TelemetryMonitor } from '../../src/causal/telemetry.js';
+import { CdpMultiplexer } from '../../src/cdp/multiplexer.js';
+import { DaemonClient } from '../../src/daemon/client.js';
+import { DaemonServer, DEFAULT_EXT_RELAY_PORT } from '../../src/daemon/server.js';
 import { installAgentSkills } from '../../src/interfaces/skill-installer.js';
 import { computeSnapshotDelta, formatSnapshotText } from '../../src/perception/differ.js';
-import { computeNodePngDiff, decodePngBuffer, encodePngBuffer } from '../../src/perception/visual-diff.js';
+import {
+  computeNodePngDiff,
+  decodePngBuffer,
+  detectImageMimeType,
+  encodePngBuffer,
+} from '../../src/perception/visual-diff.js';
+import { BP_VERSION } from '../../src/protocol/version.js';
 import type { SemanticNode } from '../../src/protocol/snapshot.js';
 
 function mockNode(overrides: Partial<SemanticNode> & { ref: string; role: string; name: string }): SemanticNode {
@@ -398,6 +408,116 @@ describe('Core Unit Tests (Delta, Telemetry, Visual Diff, Key Combos, Mocker, Re
       expect(spec).toContain(`page.once('dialog', (d) => d.dismiss())`);
       expect(spec).toContain(`await page.route("*/api/checkout"`);
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies BiDi resource types, sniffs image magic bytes & redacts sensitive request bodies', () => {
+    // BiDi resource classification avoids fetching static asset bodies!
+    expect(classifyBiDiResourceType('http://localhost/app.js', {}, 'script')).toBe('Script');
+    expect(classifyBiDiResourceType('http://localhost/styles.css', {}, '')).toBe('Stylesheet');
+    expect(classifyBiDiResourceType('http://localhost/logo.png', {}, '')).toBe('Image');
+    expect(classifyBiDiResourceType('http://localhost/api/sse', { Accept: 'text/event-stream' }, '')).toBe('EventSource');
+    expect(classifyBiDiResourceType('http://localhost/api/orders', {}, '', 'fetch')).toBe('Fetch');
+
+    // Magic-byte MIME sniffing beats wrong file extension (Firefox BiDi PNG written to .webp path!)
+    const pngBuf = encodePngBuffer(2, 2, new Uint8Array(16));
+    expect(detectImageMimeType(pngBuf, '.webp')).toBe('image/png');
+    expect(detectImageMimeType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]), '.png')).toBe('image/jpeg');
+    expect(detectImageMimeType(Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'latin1'), '.png')).toBe('image/webp');
+
+    // Request body redaction (JSON + nested + form-urlencoded) & download GUID dedup
+    const redactedJson = redactSensitiveBody(
+      JSON.stringify({ username: 'alice', password: 'SuperSecretPassword99', nested: { apiKey: 'sk-1234567890' } })
+    )!;
+    expect(redactedJson).toContain('"username":"alice"');
+    expect(redactedJson).not.toContain('SuperSecretPassword99');
+    expect(redactedJson).not.toContain('sk-1234567890');
+    expect(redactedJson).toContain('***rd99');
+    expect(redactedJson).toContain('***7890');
+
+    const redactedForm = redactSensitiveBody('user=bob&password=mysecret&role=admin');
+    expect(redactedForm).toBe('user=bob&password=***&role=admin');
+
+    // Case-insensitive & extended function keys
+    expect(parseKeyCombo('enter')?.key).toBe('Enter');
+    expect(parseKeyCombo('Ctrl+Shift+Insert')?.modifiers).toBe(10);
+    expect(parseKeyCombo('f10')?.code).toBe('F10');
+
+    // Delta reports focus/readonly/triggers changes
+    const d = computeSnapshotDelta(
+      [mockNode({ ref: 'e1', role: 'textbox', name: 'Email', states: { readonly: false } })],
+      [mockNode({ ref: 'e1', role: 'textbox', name: 'Email', states: { readonly: true, focused: true }, triggers: ['click'] })]
+    );
+    expect(d.changed).toHaveLength(1);
+    expect(d.changed[0].changes).toEqual(expect.arrayContaining(['readonly', 'focused', 'triggers: [click]']));
+  });
+
+  it('scopes OOP child iframe sessions strictly to their owning tab and enforces daemon relay token + version parity', async () => {
+    let messageHandler: ((raw: string) => void) | undefined;
+    const fakeTransport = {
+      send: () => {},
+      onMessage: (cb: (raw: string) => void) => {
+        messageHandler = cb;
+      },
+      onClose: () => {},
+      close: async () => {},
+    };
+    const mux = new CdpMultiplexer(fakeTransport);
+
+    // Attach Tab A and Tab B at root, then attach Iframe A under Tab A and Iframe B under Tab B
+    messageHandler?.(
+      JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: { sessionId: 'tab-a', targetInfo: { targetId: 'ta', type: 'page', title: 'A', url: 'http://a', attached: true } },
+      })
+    );
+    messageHandler?.(
+      JSON.stringify({
+        method: 'Target.attachedToTarget',
+        params: { sessionId: 'tab-b', targetInfo: { targetId: 'tb', type: 'page', title: 'B', url: 'http://b', attached: true } },
+      })
+    );
+    messageHandler?.(
+      JSON.stringify({
+        sessionId: 'tab-a',
+        method: 'Target.attachedToTarget',
+        params: { sessionId: 'ifr-a', targetInfo: { targetId: 'ia', type: 'iframe', title: '', url: 'http://cdn/a', attached: true } },
+      })
+    );
+    messageHandler?.(
+      JSON.stringify({
+        sessionId: 'tab-b',
+        method: 'Target.attachedToTarget',
+        params: { sessionId: 'ifr-b', targetInfo: { targetId: 'ib', type: 'iframe', title: '', url: 'http://cdn/b', attached: true } },
+      })
+    );
+
+    expect(mux.getChildFrameSessions('tab-a').map((s) => s.sessionId)).toEqual(['ifr-a']);
+    expect(mux.getChildFrameSessions('tab-b').map((s) => s.sessionId)).toEqual(['ifr-b']);
+    await mux.close();
+
+    // Daemon version parity + unauthorized /cdp relay rejection
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-daemon-sec-'));
+    const pipe =
+      process.platform === 'win32' ? `\\\\.\\pipe\\bp-sec-${Date.now()}` : path.join(tmpDir, 'bp-sec.sock');
+    const daemon = new DaemonServer(pipe);
+    await daemon.start();
+    try {
+      const client = new DaemonClient(pipe);
+      const pong = await client.call<{ pong: boolean; version: string }>('ping');
+      expect(pong.pong).toBe(true);
+      expect(pong.version).toBe(BP_VERSION);
+
+      // Connecting to /cdp WITHOUT the per-daemon secret token must be rejected with WS close code 1008
+      const closeCode = await new Promise<number>((resolve) => {
+        const rogue = new WebSocket(`ws://127.0.0.1:${DEFAULT_EXT_RELAY_PORT}/cdp`);
+        rogue.once('close', (code) => resolve(code));
+        rogue.once('error', () => resolve(1006));
+      });
+      expect([1008, 1006]).toContain(closeCode);
+    } finally {
+      await daemon.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

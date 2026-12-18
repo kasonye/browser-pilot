@@ -5,14 +5,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BpError } from '../protocol/errors.js';
 import type { DaemonMethod, DaemonRequest, DaemonResponse } from '../protocol/ipc.js';
+import { BP_VERSION } from '../protocol/version.js';
 import { getDefaultDaemonEndpoint } from './server.js';
 
 /**
- * Sub-2ms Named Pipe / Unix Socket IPC Client with automatic detached daemon startup.
+ * Sub-2ms Named Pipe / Unix Socket IPC Client with automatic detached daemon startup
+ * and version-parity self-healing on stale idle daemons.
  */
 export class DaemonClient {
   private readonly endpoint: string;
   private reqCounter = 1;
+  private versionVerified = false;
+  private versionWarned = false;
 
   constructor(endpoint = getDefaultDaemonEndpoint()) {
     this.endpoint = endpoint;
@@ -24,24 +28,92 @@ export class DaemonClient {
     sessionId = 'default',
     timeoutMs = 45_000
   ): Promise<T> {
+    // Before launching/attaching a brand-new session, verify no stale idle daemon from an older version is lingering
+    if (!this.versionVerified && (method === 'session.open' || method === 'session.attach')) {
+      await this.recycleStaleDaemonIfIdle();
+    }
+
     const id = `r_${process.pid}_${this.reqCounter++}`;
     const payload: DaemonRequest = { id, method, sessionId, params };
 
     // Fast path: connect directly without a separate pre-flight probe socket (saves 1 socket handshake per RPC!)
     try {
-      return await this.sendOverSocket<T>(payload, timeoutMs);
+      const { result, serverVersion } = await this.sendOverSocket<T>(payload, timeoutMs);
+      this.handleVersionCheck(serverVersion);
+      return result;
     } catch (err: any) {
       const code = err?.code;
       if (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EPIPE') {
         await this.ensureDaemonRunning();
-        return this.sendOverSocket<T>(payload, timeoutMs);
+        const { result, serverVersion } = await this.sendOverSocket<T>(payload, timeoutMs);
+        this.handleVersionCheck(serverVersion);
+        return result;
+      }
+      // If a stale daemon rejected a newer RPC method, automatically upgrade it when idle and retry once
+      if (
+        err instanceof BpError &&
+        err.code === 'INVALID_PARAMS' &&
+        err.message.startsWith('Unknown daemon method:') &&
+        (await this.recycleStaleDaemonIfIdle())
+      ) {
+        const { result, serverVersion } = await this.sendOverSocket<T>(payload, timeoutMs);
+        this.handleVersionCheck(serverVersion);
+        return result;
       }
       throw err;
     }
   }
 
-  private sendOverSocket<T>(payload: DaemonRequest, timeoutMs: number): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
+  private handleVersionCheck(serverVersion?: string): void {
+    if (serverVersion === BP_VERSION) {
+      this.versionVerified = true;
+      return;
+    }
+    if (!this.versionWarned) {
+      this.versionWarned = true;
+      process.stderr.write(
+        `[browser-pilot] Notice: running daemon (${serverVersion ?? 'legacy'}) differs from client (${BP_VERSION}); run "bp daemon-stop" to upgrade when active sessions finish.\n`
+      );
+    }
+  }
+
+  private async recycleStaleDaemonIfIdle(): Promise<boolean> {
+    try {
+      const { result: pong, serverVersion } = await this.sendOverSocket<{
+        pong: boolean;
+        version?: string;
+        openSessions?: string[];
+      }>({ id: `v_${process.pid}_${this.reqCounter++}`, method: 'ping' }, 2500);
+      const daemonVer = pong?.version ?? serverVersion;
+      if (daemonVer === BP_VERSION) {
+        this.versionVerified = true;
+        return false;
+      }
+      const openCount = Array.isArray(pong?.openSessions) ? pong.openSessions.length : 0;
+      if (openCount === 0) {
+        await this.sendOverSocket({ id: `sd_${process.pid}_${this.reqCounter++}`, method: 'shutdown' }, 2000).catch(
+          () => {}
+        );
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && (await this.canConnect())) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await this.ensureDaemonRunning();
+        this.versionVerified = true;
+        return true;
+      }
+      this.handleVersionCheck(daemonVer);
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private sendOverSocket<T>(
+    payload: DaemonRequest,
+    timeoutMs: number
+  ): Promise<{ result: T; serverVersion?: string }> {
+    return new Promise<{ result: T; serverVersion?: string }>((resolve, reject) => {
       const socket = net.connect(this.endpoint);
       socket.setEncoding('utf8');
 
@@ -65,7 +137,7 @@ export class DaemonClient {
           try {
             const resp = JSON.parse(line) as DaemonResponse<T>;
             if (resp.ok) {
-              resolve(resp.result as T);
+              resolve({ result: resp.result as T, serverVersion: resp.version });
             } else {
               reject(
                 new BpError(

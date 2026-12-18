@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { LaunchedBrowser } from '../cdp/launcher.js';
+import { getBrowserPilotHome, removeDirBestEffort, type LaunchedBrowser } from '../cdp/launcher.js';
 import { CdpMultiplexer } from '../cdp/multiplexer.js';
 import { BpError } from '../protocol/errors.js';
 import type { SessionOpenParams } from '../protocol/ipc.js';
@@ -99,15 +99,22 @@ export function discoverFirefoxBinary(explicitPath?: string): string {
  */
 export async function launchManagedFirefox(options: SessionOpenParams): Promise<LaunchedBrowser> {
   const executablePath = discoverFirefoxBinary(options.executablePath);
-  const baseProfileRoot = path.join(os.homedir(), '.browser-pilot', 'profiles');
   const safeRole = (options.role ?? options.sessionId ?? 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const userDataDir = path.join(baseProfileRoot, `firefox-${safeRole}`);
-  const downloadDir = path.join(
-    os.homedir(),
-    '.browser-pilot',
-    'downloads',
-    options.sessionId ?? options.role ?? 'default'
-  );
+  const safeSid = (options.sessionId ?? options.role ?? 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+
+  let ephemeralRoot: string | undefined;
+  let userDataDir: string;
+  let downloadDir: string;
+
+  if (options.ephemeral) {
+    ephemeralRoot = fs.mkdtempSync(path.join(os.tmpdir(), `bp-fx-ephemeral-${safeRole}-`));
+    userDataDir = path.join(ephemeralRoot, 'profile');
+    downloadDir = path.join(ephemeralRoot, 'downloads');
+  } else {
+    const bpHome = getBrowserPilotHome();
+    userDataDir = path.join(bpHome, 'profiles', `firefox-${safeRole}`);
+    downloadDir = path.join(bpHome, 'downloads', safeSid);
+  }
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.mkdirSync(downloadDir, { recursive: true });
 
@@ -199,6 +206,9 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
         }),
         new Promise<void>((res) => setTimeout(res, 600)),
       ]);
+      if (ephemeralRoot) {
+        removeDirBestEffort(ephemeralRoot);
+      }
     }
   };
 
@@ -207,6 +217,8 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
     mux,
     executablePath,
     userDataDir,
+    downloadDir,
+    ephemeralRoot,
     close,
   };
 }

@@ -90,11 +90,13 @@ export interface SnapshotOptions {
   scopeRef?: string;
   find?: string;
   scrollToFind?: string;
+  scrollMaxSteps?: number;
   somPath?: string;
   inlineImage?: boolean;
   includeNonInteractiveText?: boolean;
   maxNodes?: number;
   noFold?: boolean;
+  lightweight?: boolean;
 }
 
 export type UiAnomalyKind =

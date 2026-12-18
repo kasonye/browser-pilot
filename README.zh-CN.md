@@ -54,12 +54,12 @@ Browser-Pilot 从底层协议与页面微内核层面一次性解决了上述问
 ### 2. 四维渲染融合感知、首回合手势精确透视 + 增量结构 Diff
 - 单次并行拉取 `DOMSnapshot`（含真实绘制层序 `paintOrders`）+ `AXTree` + **Blink C++ `DOMDebugger.getEventListeners` 全树监听器表** + 页面常驻探针（穿透提取 React `__reactProps$/__reactFiber$`、Vue 3 生产态 `_vei`、原生 `addEventListener` 及表格 `TBODY/TABLE` 委托事件）。
 - **首回合手势标签直出（`[dblclick-only]` / `[click/dblclick]` / `[rightclick-menu]` / `[hover-only]`）**：在首次观察快照中直接标明需双击打开的表格行与卡片，彻底告别“先盲点一次单击失败后再试双击”的低效试错；对仅绑定双击的节点自动将误发的 `click` 升维为 `dblclick`，且点击表格行时自动避开行内嵌套的删除/下载子按钮。
-- **六点命中求解（穿透 Open Shadow DOM）与跨域 Iframe 坐标对齐**：递归穿透 Shadow DOM 命中检测（`deepElementFromPoint`）与跨 realm 同源 Iframe 表单输入；数学级屏蔽被 Modal 遮罩挡在底层的背景按钮；按钮中心被角标局部遮挡时自动偏移至安全象限；并支持 `OOP-Iframe` 滚动后的实时视口坐标叠加。
-- **大表格同构行智能折叠与增量 Delta（节省 80%～90% Token）**：遇到长数据表自动折叠中间重复行（完整保留表头、首尾样本行与表格下方的翻页/提交按钮，可通过 `--no-fold` 展开），同页交互仅回传增量变更节点。
+- **六点命中求解（穿透 Open/Closed Shadow DOM）与多层嵌套 Iframe 坐标对齐**：通过 `attachShadow` 预加载 Hook 与 `deepElementFromPoint` 递归穿透开放与闭合 Shadow DOM 以及任意层级嵌套同源 Iframe（`frameElement` 递归累加），数学级屏蔽被 Modal 遮罩挡在底层的背景按钮，按钮中心被角标局部遮挡时自动偏移至安全象限，并按归属 Tab 严格隔离跨域 `OOP-Iframe` 杜绝多页签串台。
+- **零重排批量打标、大表格折叠与增量 Delta（节省 80%～90% Token）**：扫描时先完成全部布局读取再批量写 `data-bp-id` 消除 Forced Reflow，中间微批步骤启用轻量扫描进一步提速；长数据表自动折叠中间重复行（完整保留表头、首尾样本行与表格下方的翻页/提交按钮，可通过 `--no-fold` 展开），同页交互仅回传增量变更节点并在视图大面积重绘时自动升回全量快照。
 
 ### 3. 一步穿透自定义下拉、物理键流回退 + 自愈型受保护微批
-- **非原生 Portal 浮层下拉框一步选择**：对 `<div role="combobox">`（AntD / MUI / Radix 等动态挂载在 `body` 的下拉组件）调用 `select` 时，自动完成“点击展开 $\rightarrow$ 等待浮层渲染 $\rightarrow$ 检索滚动定位选项 $\rightarrow$ 物理点击选中”。
-- **React `_valueTracker` 同步、富文本实例直写与掩码框物理键流回退**：内置 TinyMCE / Quill 编辑器实例探针；当日期控件或格式化掩码框拒绝直接改 `.value` 时，自动无缝回退为 `Ctrl+A -> Backspace -> 逐字符物理按键事件流`。
+- **非原生异步/搜索 Portal 浮层下拉框一步选择**：对 `<div role="combobox">`（AntD `showSearch` / MUI Autocomplete / Radix / Shadow DOM 下拉组件）调用 `select` 时，自动完成“点击展开 $\rightarrow$ 检测搜索框自动键入筛选词 $\rightarrow$ 等待异步浮层渲染 $\rightarrow$ 检索滚动定位选项 $\rightarrow$ 物理点击选中”。
+- **React `_valueTracker` 同步、动态文件选择器拦截、Unicode 键流回退与 HTML5 原生拖拽**：内置 TinyMCE / Quill 编辑器探针；支持拦截点击按钮动态创建的游离 `<input type="file">` 文件选择框（`Page.setInterceptFileChooserDialog`）；掩码框回退对中文/Unicode 自动走 `Input.insertText` 避免丢字；对 HTML5 `draggable` 拖拽自动补充平滑多步插值与 `DragEvent` `DataTransfer` 兜底。
 - **语义指纹热重绑 + 毫秒级微批断路器**：微批填表过程中即使遭遇 React 整块表单 `unmount -> remount` 节点重建，也能通过 `{ role, name, tag, ordinal }` 语义指纹自动无感热重绑 `ref`；一旦出现意外弹窗或接口报错则毫秒级原地熔断。
 - **拟真鼠标指针 SVG 与拟人化流式填表节奏**：有头模式下默认启用 `human` 节奏（支持 `--pace human|slow|fast` 随时切换），展示带白色描边与阴影的**拟真鼠标箭头指针 SVG**（平滑曲线滑行、点击按压回弹、柔和浅蓝水波纹与焦点框），输入框采用接近真人的**逐字符流式打字与光标推进**，微批多字段间自带自然目光切换停顿（截图瞬间自动隐藏；无头模式下自动切换 `fast` 零延迟极速执行）。
 
@@ -68,7 +68,7 @@ Browser-Pilot 从底层协议与页面微内核层面一次性解决了上述问
 - **免疫长连接且感知 Spinner 的自适应微静默**：仅追踪当前动作因果派生的非流式 `fetch/XHR` 归零 + 可见加载指示器（`aria-busy`、`.spinner-border`、`.ant-spin-spinning`）退场 + 双 `rAF` 帧稳定，彻底告别 SSE / WebSocket 页面假死与骨架屏抢跑。
 - **全栈异常回传与 `< 1.5ms` 前端 UI 坏味道自动体检**：每步回执自动附带 `HTTP 4xx/5xx`、未捕获异常、**`HTTP 200` JSON 业务软报错与 GraphQL `errors[]`**（带敏感请求头自动脱敏与单调序列 checkpoint 防溢出），支持完整 Console 日志（`bp console`）与 WebSocket 帧（`bp ws`）排查，并在不消耗视觉 Token 的前提下自动揪出模板脏值泄漏（`undefined` / `NaN` / `[object Object]` / `Invalid Date`）、破损图片、意外横向滚动条溢出与交互按钮重叠碰撞。
 - **按需路由拦截的双核混沌注入（`bp mock`）+ 一键环境仿真（`bp emulate`）**：仅拦截匹配 URL 模式的请求（静态资源零开销直通），在 Chromium 与 Firefox 中动态注入 `503` 报错、弱网延迟、断网阻断以及 `--once` 单次瞬态故障，并支持一键切换移动端视口、暗黑模式、离线断网、跨时区与多语言环境。
-- **CSP 免疫纯 Node 像素视觉对比（支持动态区域掩码）、条件等待、组合快捷键与生产级 `.spec.ts` 编译（`v0.7`）**：内置零依赖纯 Node.js（`node:zlib`）PNG 编解码与像素差分引擎，彻底免疫严格 `img-src 'self'` CSP 拦截并支持 `--mask` 屏蔽时间戳等动态区域；支持本地条件等待（`--wait-text`/`--wait-hidden`/`--wait-url`/`--wait-response`）、虚拟列表步进寻路（`--scroll-find`）、组合键（`Control+K`、`Shift+Tab`）与 `(x, y)` Canvas 兜底点击；MCP 原生支持 `image` 多模态图片回传与 `ToolAnnotations`；导出报告自动脱敏密码并将 `dialog`/`route` 规则编译进 Playwright `.spec.ts`。
+- **CSP 免疫视觉对比、穿透式条件等待、安全加固与临时会话治理（`v0.8`）**：内置零依赖纯 Node.js（`node:zlib`）PNG 像素差分引擎，免疫严格 `img-src 'self'` CSP 并支持 `--mask` 屏蔽动态区域；`--wait-text`/`--wait-hidden` 穿透 Open/Closed Shadow DOM 与 Iframe，`--scroll-find` 支持向上折返与横向虚拟列寻路；请求体敏感字段（`password`/`token`/`apiKey`）自动脱敏，本地 MV3 扩展桥升级多标签页 + 自动重连 + 每进程 Secret Token 鉴权，守护进程支持版本不一致自动热重启，MCP 图片按字节头魔数精准标注 MIME，并支持零磁盘残留 `--ephemeral` 会话与 `bp cleanup` 一键清理。
 
 ---
 
@@ -177,12 +177,12 @@ bp install-skills --project . --with-rules --with-mcp
 
 ```bash
 # 1. 会话、环境仿真与多标签管理 (支持 Chrome / Edge / Chromium / Firefox)
-bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
+bp open [url] [-s <session>] [--role <name>] [--ephemeral] [--viewport <WxH>] [--headless] [--channel chrome|msedge|chromium|firefox]
 bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
 bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>]
 bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
 bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
-bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
+bp sessions | bp close [-s <session>] [--all] | bp cleanup [--tests-only | --all] [--dry-run] | bp daemon-stop
 
 # 2. 页面感知、虚拟列表寻路与带标号视觉截图 (Set-of-Mark)
 bp obs [--full] [--no-fold] [--scope <ref>] [--find <关键字>] [--scroll-find <关键字>] [--som ./reports/som.webp] [-s <session>]
@@ -230,7 +230,7 @@ bp report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
 
 ## 本地开发与魔鬼靶场测试
 
-本仓库内置了一套覆盖 **21 大 Chromium CDP 场景 + 10 大 Firefox WebDriver BiDi 跨内核场景**（含 Open Shadow DOM 穿透、跨 realm Iframe 表单输入、组合键、Canvas 坐标点击、条件等待、动态区域掩码视觉对比等）的自动化真机靶场（`tests/arena/`）：
+本仓库内置了一套覆盖 **22 大 Chromium CDP 场景 + 11 大 Firefox WebDriver BiDi 跨内核场景**（含 Open/Closed Shadow DOM 穿透、双层嵌套 Iframe、动态游离文件选择器、异步搜索下拉框、HTML5 拖拽、向上折返虚拟滚动、组合键、Canvas 坐标点击、动态区域掩码视觉对比等）的自动化真机靶场（`tests/arena/`）：
 
 ```bash
 npm run build       # 编译页面内微内核、守护进程、CLI、MCP 与 MV3 扩展

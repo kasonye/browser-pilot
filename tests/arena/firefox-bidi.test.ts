@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BrowserSession, BpError, discoverFirefoxBinary } from '../../src/index.js';
+import { BrowserSession, BpError, detectImageMimeType, discoverFirefoxBinary } from '../../src/index.js';
 import { startArenaServer, type ArenaServer } from './server.js';
 
 let hasFirefox = false;
@@ -23,6 +23,8 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
     session = await BrowserSession.launch({
       sessionId: `fx-arena-${Date.now()}`,
       role: `fx-role-${Date.now()}`,
+      ephemeral: true,
+      baselineDir: path.join(tempDir, 'baselines'),
       browserChannel: 'firefox',
       url: arena.url,
       headless: true,
@@ -262,4 +264,41 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
     await session.act({ op: 'click', ref: jobBtn.ref });
     expect((await session.act({ op: 'wait', waitForText: 'DELAYED_JOB_FINISHED', timeoutMs: 4000 })).ok).toBe(true);
   }, 15_000);
+
+  it('FX-11 (v0.8): Captures console.warn in Gecko BiDi, pierces Closed Shadow DOM & Nested Iframe, solves Async Search Combobox, HTML5 DnD & accurate PNG MIME sniffing', async () => {
+    // 1. Non-error console logs (warn) are now forwarded faithfully by BiDi bridge!
+    const warns = session.inspectConsole({ level: 'warn' });
+    expect(warns.some((w) => w.text.includes('DELAYED_JOB_WARN'))).toBe(true);
+
+    const snap = await session.observe({ full: true });
+
+    // 2. Closed Shadow DOM click + deep waitForText inside closed shadow root
+    const closedBtn = snap.nodes.find((n) => n.name === 'Closed Shadow Trigger')!;
+    expect(closedBtn).toBeDefined();
+    expect((await session.act({ op: 'click', ref: closedBtn.ref })).ok).toBe(true);
+    expect((await session.act({ op: 'wait', waitForText: 'CLOSED_SHADOW_OK', timeoutMs: 3000 })).ok).toBe(true);
+
+    // 3. 2-Level Nested Same-Origin Iframe button click in Gecko
+    const nestedBtn = snap.nodes.find((n) => n.name === 'Nested Frame Button')!;
+    expect(nestedBtn).toBeDefined();
+    expect((await session.act({ op: 'click', ref: nestedBtn.ref })).ok).toBe(true);
+    expect((await session.assert({ visibleText: 'NESTED_IFRAME_OK' })).passed).toBe(true);
+
+    // 4. Searchable Async Portal Combobox in Gecko
+    const asyncCombo = snap.nodes.find((n) => n.name === 'Async Country Search')!;
+    expect(asyncCombo).toBeDefined();
+    expect((await session.act({ op: 'select', ref: asyncCombo.ref, value: 'Singapore' })).ok).toBe(true);
+    expect((await session.assert({ visibleText: 'COUNTRY:Singapore' })).passed).toBe(true);
+
+    // 5. HTML5 Native Drag-and-Drop fallback in Gecko BiDi
+    const dndSrc = snap.nodes.find((n) => n.name === 'Drag Ticket #42')!;
+    const dndDst = snap.nodes.find((n) => n.name === 'Done Column')!;
+    expect((await session.act({ op: 'drag', ref: dndSrc.ref, targetRef: dndDst.ref })).ok).toBe(true);
+    expect((await session.assert({ visibleText: 'HTML5_DND_OK:TICKET-42' })).passed).toBe(true);
+
+    // 6. Verify .webp SoM screenshot in Firefox BiDi sniffs true 'image/png' MIME via magic bytes!
+    const fakeWebpPath = path.join(tempDir, 'fx-magic-check.webp');
+    await session.observe({ somPath: fakeWebpPath });
+    expect(detectImageMimeType(fs.readFileSync(fakeWebpPath), '.webp')).toBe('image/png');
+  }, 20_000);
 });

@@ -28,6 +28,7 @@ const KEY_MAP: Record<string, KeySpec> = {
   Esc: { key: 'Escape', code: 'Escape', keyCode: 27 },
   Backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
   Delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+  Insert: { key: 'Insert', code: 'Insert', keyCode: 45 },
   Space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
   ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
   ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
@@ -39,9 +40,23 @@ const KEY_MAP: Record<string, KeySpec> = {
   PageDown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
   F1: { key: 'F1', code: 'F1', keyCode: 112 },
   F2: { key: 'F2', code: 'F2', keyCode: 113 },
+  F3: { key: 'F3', code: 'F3', keyCode: 114 },
+  F4: { key: 'F4', code: 'F4', keyCode: 115 },
   F5: { key: 'F5', code: 'F5', keyCode: 116 },
+  F6: { key: 'F6', code: 'F6', keyCode: 117 },
+  F7: { key: 'F7', code: 'F7', keyCode: 118 },
+  F8: { key: 'F8', code: 'F8', keyCode: 119 },
+  F9: { key: 'F9', code: 'F9', keyCode: 120 },
+  F10: { key: 'F10', code: 'F10', keyCode: 121 },
+  F11: { key: 'F11', code: 'F11', keyCode: 122 },
   F12: { key: 'F12', code: 'F12', keyCode: 123 },
 };
+
+const KEY_MAP_LOWER = new Map<string, KeySpec>(
+  Object.entries(KEY_MAP).map(([k, v]) => [k.toLowerCase(), v])
+);
+
+const SHIFTED_ASCII_SYMBOLS = new Set('!@#$%^&*()_+{}|:"<>?~'.split(''));
 
 export interface ParsedKeyCombo {
   modifiers: number; // CDP bitmask: Alt=1, Control=2, Meta=4, Shift=8
@@ -73,7 +88,7 @@ export function parseKeyCombo(raw: string): ParsedKeyCombo | null {
     else if (m === 'shift') modifiers |= 8;
   }
 
-  const directSpec = KEY_MAP[mainToken];
+  const directSpec = KEY_MAP[mainToken] ?? KEY_MAP_LOWER.get(mainToken.toLowerCase());
   if (directSpec) {
     return {
       modifiers,
@@ -198,7 +213,11 @@ export class ActionActuator {
     return PACE_PROFILES[this.pace].batchInterStepMs;
   }
 
-  async execute(pageSession: CdpSession, cmd: ActionCommand): Promise<ActionReceipt> {
+  async execute(
+    pageSession: CdpSession,
+    cmd: ActionCommand,
+    execOptions?: { lightweightSnapshot?: boolean }
+  ): Promise<ActionReceipt> {
     const startTs = performance.now();
     await this.perception.ensureInPageRuntime(pageSession);
 
@@ -587,7 +606,7 @@ export class ActionActuator {
             }>('Runtime.evaluate', {
               expression: `window.__bp.scrollToFind(${JSON.stringify(cmd.scrollToFind)}, ${
                 containerBinding ? containerBinding.bpId : 'undefined'
-              })`,
+              }, ${cmd.scrollMaxSteps ?? 60})`,
               awaitPromise: true,
               returnByValue: true,
             });
@@ -622,6 +641,8 @@ export class ActionActuator {
         case 'drag': {
           let srcPt: { x: number; y: number };
           let dstPt: { x: number; y: number };
+          let srcBinding: InternalNodeBinding | undefined;
+          let dstBinding: InternalNodeBinding | undefined;
           if (
             typeof cmd.x === 'number' &&
             typeof cmd.y === 'number' &&
@@ -634,12 +655,24 @@ export class ActionActuator {
             if (!cmd.ref || !cmd.targetRef) {
               throw new BpError('INVALID_PARAMS', 'drag requires ref + targetRef (or x/y + targetX/targetY)');
             }
-            const srcBinding = await resolvePrimary(cmd.ref);
-            const dstBinding = await this.resolveOrHealBinding(pageSession, cmd.targetRef);
+            srcBinding = await resolvePrimary(cmd.ref);
+            dstBinding = await this.resolveOrHealBinding(pageSession, cmd.targetRef);
             resolvedDestTarget = toTargetMeta(dstBinding);
             srcPt = await this.prepareClickCoordinates(pageSession, srcBinding);
             dstPt = await this.prepareClickCoordinates(pageSession, dstBinding);
           }
+
+          const preDragMutSeq = srcBinding
+            ? (
+                await pageSession
+                  .send<{ result?: { value?: number } }>('Runtime.evaluate', {
+                    expression: 'window.__bp ? window.__bp.mutationSeq : 0',
+                    returnByValue: true,
+                  })
+                  .catch(() => null)
+              )?.result?.value ?? 0
+            : 0;
+
           await pageSession.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: srcPt.x, y: srcPt.y });
           await pageSession.send('Input.dispatchMouseEvent', {
             type: 'mousePressed',
@@ -649,18 +682,18 @@ export class ActionActuator {
             buttons: 1,
             clickCount: 1,
           });
-          await pageSession.send('Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: (srcPt.x + dstPt.x) / 2,
-            y: (srcPt.y + dstPt.y) / 2,
-            buttons: 1,
-          });
-          await pageSession.send('Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: dstPt.x,
-            y: dstPt.y,
-            buttons: 1,
-          });
+          // Smooth 6-step pointer interpolation so pointer-based libraries (dnd-kit, SortableJS, sliders) reliably activate
+          const dragSteps = 6;
+          for (let s = 1; s <= dragSteps; s++) {
+            const t = s / dragSteps;
+            await pageSession.send('Input.dispatchMouseEvent', {
+              type: 'mouseMoved',
+              x: Math.round(srcPt.x + (dstPt.x - srcPt.x) * t),
+              y: Math.round(srcPt.y + (dstPt.y - srcPt.y) * t),
+              buttons: 1,
+            });
+            await sleepMs(10);
+          }
           await pageSession.send('Input.dispatchMouseEvent', {
             type: 'mouseReleased',
             x: dstPt.x,
@@ -669,6 +702,31 @@ export class ActionActuator {
             buttons: 0,
             clickCount: 1,
           });
+
+          // HTML5 native Drag-and-Drop fallback: if source is draggable="true" and pointer drag caused 0 DOM mutations
+          // (common in headless Chromium / Firefox BiDi where synthetic pointer events don't open OS drag sessions),
+          // dispatch a full HTML5 DragEvent sequence with shared DataTransfer!
+          if (srcBinding && dstBinding && srcBinding.node.triggers?.includes('drag')) {
+            await sleepMs(20);
+            const postDragMutSeq =
+              (
+                await pageSession
+                  .send<{ result?: { value?: number } }>('Runtime.evaluate', {
+                    expression: 'window.__bp ? window.__bp.mutationSeq : 0',
+                    returnByValue: true,
+                  })
+                  .catch(() => null)
+              )?.result?.value ?? preDragMutSeq;
+            if (postDragMutSeq === preDragMutSeq) {
+              const targetSession = this.resolveTargetSession(pageSession, srcBinding);
+              await targetSession
+                .send('Runtime.evaluate', {
+                  expression: `window.__bp?.dispatchHtml5DragDrop(${srcBinding.bpId}, ${dstBinding.bpId})`,
+                  returnByValue: true,
+                })
+                .catch(() => {});
+            }
+          }
           break;
         }
       }
@@ -712,16 +770,18 @@ export class ActionActuator {
 
     await this.telemetry.flushPendingBodyInspections(150);
     const telemetryDelta = this.telemetry.collectDelta(telemetryCp);
-    const snapshot = await this.perception.captureSnapshot(this.mux, pageSession);
+    const snapshot = await this.perception.captureSnapshot(this.mux, pageSession, {
+      lightweight: execOptions?.lightweightSnapshot,
+    });
 
-    // Check snapshot delta as an additional causal proof (e.g. iframe mutation or ARIA state flip)
-    if (
-      signals.length === 0 &&
+    // Check snapshot delta as an additional causal proof (e.g. iframe mutation or ARIA state flip),
+    // excluding pure focus/blur shifts so dead no-op buttons never produce false-positive OK receipts!
+    const hasMeaningfulDelta =
       snapshot.delta &&
       (snapshot.delta.added.length > 0 ||
-        snapshot.delta.changed.length > 0 ||
-        snapshot.delta.removedRefs.length > 0)
-    ) {
+        snapshot.delta.removedRefs.length > 0 ||
+        snapshot.delta.changed.some((c) => c.changes.some((ch) => ch !== 'focused' && ch !== 'blurred')));
+    if (signals.length === 0 && hasMeaningfulDelta) {
       signals.push('dom_mutated');
     }
 
@@ -883,11 +943,16 @@ export class ActionActuator {
       await this.clickTarget(pageSession, binding, 'left', 1, `open combobox ${binding.ref}`);
     }
 
-    // 2. Poll up to 400ms for portal options to mount in DOM
+    // 2. Poll up to 1500ms for portal options to mount in DOM (early exit in ~25ms for local portals!).
+    // If not visible after ~160ms and the combobox has a searchable <input> (AntD showSearch / MUI Autocomplete),
+    // automatically type the query to trigger local/async filtering!
     let foundOption: { found: boolean; x?: number; y?: number; matchedText?: string; reason?: string } = {
       found: false,
     };
-    const deadline = Date.now() + 400;
+    let triedSearchInput = false;
+    const pollStart = Date.now();
+    const deadline = pollStart + 1500;
+
     while (Date.now() < deadline) {
       const res = await targetSession.send<{ result?: { value?: typeof foundOption } }>(
         'Runtime.evaluate',
@@ -901,6 +966,25 @@ export class ActionActuator {
         break;
       }
       foundOption = res.result?.value ?? { found: false };
+
+      if (!triedSearchInput && Date.now() - pollStart >= 140) {
+        triedSearchInput = true;
+        const searchProbe = await targetSession
+          .send<{ result?: { value?: { found: boolean; inputBpId?: number } } }>('Runtime.evaluate', {
+            expression: `window.__bp.findPortalSearchInput(${binding.bpId})`,
+            returnByValue: true,
+          })
+          .catch(() => null);
+        if (searchProbe?.result?.value?.found && searchProbe.result.value.inputBpId) {
+          await targetSession
+            .send('Runtime.evaluate', {
+              expression: `window.__bp.syncValue(${searchProbe.result.value.inputBpId}, ${JSON.stringify(optionText)})`,
+              returnByValue: true,
+            })
+            .catch(() => {});
+        }
+      }
+
       await new Promise((r) => setTimeout(r, 25));
     }
 
@@ -911,30 +995,41 @@ export class ActionActuator {
       );
     }
 
+    // Apply live OOP cross-origin iframe offset if combobox lives inside an OOP iframe
+    let optX = foundOption.x;
+    let optY = foundOption.y;
+    if (targetSession !== pageSession) {
+      const oopOffset = await this.perception.resolveOopIframeOffset(pageSession, targetSession);
+      if (oopOffset) {
+        optX = Math.round((optX + oopOffset.x) * 10) / 10;
+        optY = Math.round((optY + oopOffset.y) * 10) / 10;
+      }
+    }
+
     // 3. Click matched portal option physically
     const timings = this.getTimings();
     const showHud = this.enableLiveHud || this.pace !== 'fast';
     if (timings.baseGlideMs > 0) {
       await this.glideMouseTrajectory(
         pageSession,
-        foundOption.x,
-        foundOption.y,
+        optX,
+        optY,
         `select "${foundOption.matchedText}"`
       );
       await sleepMs(timings.preClickPauseMs);
     }
     if (showHud) {
-      await this.emitHud(pageSession, foundOption.x, foundOption.y, `select "${foundOption.matchedText}"`, undefined, 'click');
+      await this.emitHud(pageSession, optX, optY, `select "${foundOption.matchedText}"`, undefined, 'click');
     }
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
-      x: foundOption.x,
-      y: foundOption.y,
+      x: optX,
+      y: optY,
     });
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',
-      x: foundOption.x,
-      y: foundOption.y,
+      x: optX,
+      y: optY,
       button: 'left',
       buttons: 1,
       clickCount: 1,
@@ -942,8 +1037,8 @@ export class ActionActuator {
     await sleepMs(timings.pressHoldMs);
     await pageSession.send('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
-      x: foundOption.x,
-      y: foundOption.y,
+      x: optX,
+      y: optY,
       button: 'left',
       buttons: 0,
       clickCount: 1,
@@ -981,22 +1076,31 @@ export class ActionActuator {
     });
     await this.dispatchKeyPress(pageSession, 'Backspace');
 
-    // Type character-by-character with full keyDown + char + keyUp events for keydown-driven masks
+    // Type character-by-character: ASCII uses full keyDown/keyUp for keydown-driven masks;
+    // non-ASCII (CJK / Emoji / Unicode) uses Input.insertText so characters are never dropped!
     const timings = this.getTimings();
     for (const ch of text) {
-      const upperCode = ch.toUpperCase().charCodeAt(0);
-      await pageSession.send('Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        key: ch,
-        text: ch,
-        unmodifiedText: ch,
-        windowsVirtualKeyCode: upperCode,
-      });
-      await pageSession.send('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: ch,
-        windowsVirtualKeyCode: upperCode,
-      });
+      const codePoint = ch.codePointAt(0) ?? 0;
+      if (codePoint > 127) {
+        await pageSession.send('Input.insertText', { text: ch });
+      } else {
+        const isShifted = (ch >= 'A' && ch <= 'Z') || SHIFTED_ASCII_SYMBOLS.has(ch);
+        const upperCode = ch.toUpperCase().charCodeAt(0);
+        await pageSession.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          modifiers: isShifted ? 8 : 0,
+          key: ch,
+          text: ch,
+          unmodifiedText: ch,
+          windowsVirtualKeyCode: upperCode,
+        });
+        await pageSession.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          modifiers: isShifted ? 8 : 0,
+          key: ch,
+          windowsVirtualKeyCode: upperCode,
+        });
+      }
       if (timings.charDelayMs > 0) {
         await sleepMs(timings.charDelayMs);
       }
@@ -1092,7 +1196,7 @@ export class ActionActuator {
     let rect = info.rect;
     if (targetSession !== pageSession && info.rect) {
       const oopOffset = await this.perception.resolveOopIframeOffset(pageSession, targetSession);
-      if (Math.abs(oopOffset.x) > 0.5 || Math.abs(oopOffset.y) > 0.5) {
+      if (oopOffset && (Math.abs(oopOffset.x) > 0.5 || Math.abs(oopOffset.y) > 0.5)) {
         rect = {
           x: Math.round((info.rect.x + oopOffset.x) * 10) / 10,
           y: Math.round((info.rect.y + oopOffset.y) * 10) / 10,
@@ -1298,18 +1402,52 @@ export class ActionActuator {
       }
 
       if (ok && (cmd.waitForUrl || cmd.waitForText || cmd.waitForHidden)) {
+        const expr = `({
+          url: location.href,
+          hasText: ${
+            cmd.waitForText
+              ? `(window.__bp?.hasVisibleText ? window.__bp.hasVisibleText(${JSON.stringify(cmd.waitForText)}) : (document.body?.innerText || '').toLowerCase().includes(${JSON.stringify(cmd.waitForText.toLowerCase())}))`
+              : 'true'
+          },
+          hasHidden: ${
+            cmd.waitForHidden
+              ? `(window.__bp?.hasVisibleText ? window.__bp.hasVisibleText(${JSON.stringify(cmd.waitForHidden)}) : (document.body?.innerText || '').toLowerCase().includes(${JSON.stringify(cmd.waitForHidden.toLowerCase())}))`
+              : 'false'
+          }
+        })`;
         const probe = await pageSession
-          .send<{ result?: { value?: { url: string; bodyText: string } } }>('Runtime.evaluate', {
-            expression: `({ url: location.href, bodyText: (document.body?.innerText || '').toLowerCase() })`,
+          .send<{ result?: { value?: { url: string; hasText: boolean; hasHidden: boolean } } }>('Runtime.evaluate', {
+            expression: expr,
             returnByValue: true,
           })
           .catch(() => null);
         const curUrl = probe?.result?.value?.url ?? '';
-        const bodyText = probe?.result?.value?.bodyText ?? '';
+        let hasText = Boolean(probe?.result?.value?.hasText);
+        let hasHidden = Boolean(probe?.result?.value?.hasHidden);
+
+        // Also check attached OOP child iframes belonging to this page when searching for text
+        if ((cmd.waitForText && !hasText) || (cmd.waitForHidden && !hasHidden)) {
+          const childFrames = this.mux.getChildFrameSessions(pageSession.sessionId);
+          for (const cf of childFrames) {
+            const offset = await this.perception.resolveOopIframeOffset(pageSession, cf).catch(() => null);
+            if (!offset) continue;
+            const cfProbe = await cf
+              .send<{ result?: { value?: { hasText: boolean; hasHidden: boolean } } }>('Runtime.evaluate', {
+                expression: `({
+                  hasText: ${cmd.waitForText ? `(window.__bp?.hasVisibleText ? window.__bp.hasVisibleText(${JSON.stringify(cmd.waitForText)}) : (document.body?.innerText || '').toLowerCase().includes(${JSON.stringify(cmd.waitForText.toLowerCase())}))` : 'false'},
+                  hasHidden: ${cmd.waitForHidden ? `(window.__bp?.hasVisibleText ? window.__bp.hasVisibleText(${JSON.stringify(cmd.waitForHidden)}) : (document.body?.innerText || '').toLowerCase().includes(${JSON.stringify(cmd.waitForHidden.toLowerCase())}))` : 'false'}
+                })`,
+                returnByValue: true,
+              })
+              .catch(() => null);
+            if (cfProbe?.result?.value?.hasText) hasText = true;
+            if (cfProbe?.result?.value?.hasHidden) hasHidden = true;
+          }
+        }
 
         if (cmd.waitForUrl && !curUrl.includes(cmd.waitForUrl)) ok = false;
-        if (cmd.waitForText && !bodyText.includes(cmd.waitForText.toLowerCase())) ok = false;
-        if (cmd.waitForHidden && bodyText.includes(cmd.waitForHidden.toLowerCase())) ok = false;
+        if (cmd.waitForText && !hasText) ok = false;
+        if (cmd.waitForHidden && hasHidden) ok = false;
       }
 
       if (ok) return;
@@ -1363,7 +1501,53 @@ export class ActionActuator {
       }
     }
 
-    // Channel 2: In-page DataTransfer File synthesis (handles both wrapper <button> containing hidden <input type=file> AND custom drag-drop zones!)
+    // Channel 2 (Chromium CDP): Intercept dynamic detached <input type="file"> file chooser triggered by button click!
+    const hasNestedInput = await targetSession
+      .send<{ result?: { value?: boolean } }>('Runtime.evaluate', {
+        expression: `(() => { const el = window.__bp.getElementById(${binding.bpId}); return Boolean(el && el.querySelector && el.querySelector('input[type="file"]')); })()`,
+        returnByValue: true,
+      })
+      .then((r) => Boolean(r.result?.value))
+      .catch(() => false);
+
+    if (!this.mux.isBiDi && !hasNestedInput) {
+      let intercepted = false;
+      await targetSession
+        .send('Page.setInterceptFileChooserDialog', { enabled: true })
+        .catch(() => {});
+      try {
+        const chooserPromise = new Promise<{ backendNodeId?: number } | null>((resolve) => {
+          const timer = setTimeout(() => {
+            targetSession.removeListener('Page.fileChooserOpened', onChooser);
+            resolve(null);
+          }, 220);
+          const onChooser = (params: any) => {
+            clearTimeout(timer);
+            resolve({ backendNodeId: params?.backendNodeId });
+          };
+          targetSession.once('Page.fileChooserOpened', onChooser);
+        });
+
+        await this.clickTarget(pageSession, binding, 'left', 1, `upload chooser ${binding.ref}`);
+        const chooser = await chooserPromise;
+        if (chooser?.backendNodeId) {
+          await targetSession.send('DOM.setFileInputFiles', {
+            files: absPaths,
+            backendNodeId: chooser.backendNodeId,
+          });
+          intercepted = true;
+        }
+      } catch {
+        // Fall through to Channel 3 DataTransfer synthesis
+      } finally {
+        await targetSession
+          .send('Page.setInterceptFileChooserDialog', { enabled: false })
+          .catch(() => {});
+      }
+      if (intercepted) return;
+    }
+
+    // Channel 3: In-page DataTransfer File synthesis (handles both wrapper <button> containing hidden <input type=file> AND custom drag-drop zones!)
     const filesPayload = absPaths.map((abs) => {
       const ext = path.extname(abs).toLowerCase();
       return {

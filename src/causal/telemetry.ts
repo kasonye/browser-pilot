@@ -39,6 +39,66 @@ const SENSITIVE_HEADER_KEYS = new Set([
 
 const SPECIFIC_ERROR_CODE_KEYS = new Set(['errcode', 'errorcode', 'retcode', 'error_code', 'err_code']);
 
+const SENSITIVE_BODY_KEY_REGEX =
+  /^(?:password|passwd|pwd|secret|client_?secret|token|access_?token|refresh_?token|id_?token|api_?key|authorization|credit_?card|card_?number|cvv|cvc|ssn|pin)$/i;
+
+function redactJsonValueRecursive(val: unknown, depth = 0): unknown {
+  if (depth > 8 || val === null || val === undefined) return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => redactJsonValueRecursive(item, depth + 1));
+  }
+  if (typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (SENSITIVE_BODY_KEY_REGEX.test(k) && v !== null && v !== undefined && v !== '') {
+        out[k] = typeof v === 'string' ? redactHeaderValue(v) : '***';
+      } else {
+        out[k] = redactJsonValueRecursive(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+/**
+ * Redacts sensitive fields (passwords, tokens, API keys, secrets) from JSON and URL-encoded
+ * request bodies before storing or returning them in telemetry / HTML reports.
+ */
+export function redactSensitiveBody(body?: string): string | undefined {
+  if (!body) return body;
+  const trimmed = body.trim();
+  if (!trimmed) return body;
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return JSON.stringify(redactJsonValueRecursive(parsed));
+    } catch {
+      // Fall through to regex redaction for truncated/malformed JSON
+    }
+  }
+
+  // Handle application/x-www-form-urlencoded (e.g. username=alice&password=secret123)
+  if (trimmed.includes('=') && !trimmed.includes('\n')) {
+    const parts = trimmed.split('&');
+    let mutated = false;
+    const redactedParts = parts.map((part) => {
+      const eq = part.indexOf('=');
+      if (eq <= 0) return part;
+      const key = decodeURIComponent(part.slice(0, eq).replace(/\+/g, ' '));
+      if (SENSITIVE_BODY_KEY_REGEX.test(key)) {
+        mutated = true;
+        return `${part.slice(0, eq)}=***`;
+      }
+      return part;
+    });
+    if (mutated) return redactedParts.join('&');
+  }
+
+  return body;
+}
+
 export function redactHeaderValue(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return trimmed;
@@ -167,6 +227,7 @@ export class TelemetryMonitor {
     this.boundSessions.add(rootSession);
 
     rootSession.on('Browser.downloadWillBegin', (params: any) => {
+      if (params.guid && this.downloads.some((d) => d.guid === params.guid)) return;
       this.downloads.push({
         seq: this.nextDownloadSeq++,
         guid: params.guid,
@@ -246,7 +307,7 @@ export class TelemetryMonitor {
         resourceType,
         startTime: Date.now(),
         requestHeaders: redactHeaders(rawHeaders),
-        requestBody: params.request?.postData,
+        requestBody: redactSensitiveBody(params.request?.postData),
         isStreaming,
       };
       this.requests.set(reqId, rec);
@@ -434,6 +495,7 @@ export class TelemetryMonitor {
     });
 
     session.on('Page.downloadWillBegin', (params: any) => {
+      if (params.guid && this.downloads.some((d) => d.guid === params.guid)) return;
       this.downloads.push({
         seq: this.nextDownloadSeq++,
         guid: params.guid,

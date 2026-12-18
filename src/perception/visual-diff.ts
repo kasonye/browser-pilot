@@ -47,6 +47,30 @@ export interface DecodedPng {
 }
 
 /**
+ * Sniffs true image MIME type from file header magic bytes (immune to mismatched file extensions,
+ * e.g. Firefox BiDi returning lossless PNG bytes for a .webp temp file path).
+ */
+export function detectImageMimeType(buf: Buffer, fallbackExt = ''): 'image/png' | 'image/jpeg' | 'image/webp' {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  const ext = fallbackExt.toLowerCase();
+  if (ext === '.png' || ext === 'png') return 'image/png';
+  if (ext === '.jpg' || ext === '.jpeg' || ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  return 'image/webp';
+}
+
+/**
  * Zero-dependency pure Node.js PNG decoder supporting standard 8-bit
  * RGB, RGBA, Grayscale, Grayscale+Alpha, and Indexed Palette PNGs.
  * 100% immune to target page CSP (img-src 'self') restrictions!

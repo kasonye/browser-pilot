@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -13,6 +14,7 @@ import type {
   SessionOpenParams,
 } from '../protocol/ipc.js';
 import type { SnapshotOptions } from '../protocol/snapshot.js';
+import { BP_VERSION } from '../protocol/version.js';
 import { BrowserSession } from './session.js';
 
 export function getDefaultDaemonEndpoint(): string {
@@ -39,6 +41,7 @@ export class DaemonServer {
   private readonly endpoint: string;
   private readonly idleTimeoutMs: number;
   private hasActiveExtClient = false;
+  private readonly extRelayToken = crypto.randomBytes(24).toString('hex');
 
   constructor(endpoint = getDefaultDaemonEndpoint(), idleTimeoutMs = 45 * 60 * 1000) {
     this.endpoint = endpoint;
@@ -113,6 +116,13 @@ export class DaemonServer {
             }
           });
         } else if (urlPath.startsWith('/cdp')) {
+          // Authenticate /cdp clients with per-daemon secret token so arbitrary local processes cannot hijack the user's bridged browser!
+          const parsedUrl = new URL(urlPath, 'http://127.0.0.1');
+          const token = parsedUrl.searchParams.get('token') ?? String(req.headers['x-bp-token'] ?? '');
+          if (token !== this.extRelayToken) {
+            ws.close(1008, 'Unauthorized relay token');
+            return;
+          }
           cdpClients.add(ws);
           ws.on('message', (data) => {
             const text = typeof data === 'string' ? data : data.toString('utf8');
@@ -191,12 +201,13 @@ export class DaemonServer {
     let response: DaemonResponse;
     try {
       const result = await this.dispatch(req);
-      response = { id: req.id, ok: true, result };
+      response = { id: req.id, ok: true, version: BP_VERSION, result };
     } catch (err) {
       if (err instanceof BpError) {
         response = {
           id: req.id,
           ok: false,
+          version: BP_VERSION,
           error: {
             code: err.code,
             message: err.message,
@@ -208,6 +219,7 @@ export class DaemonServer {
         response = {
           id: req.id,
           ok: false,
+          version: BP_VERSION,
           error: {
             code: 'CDP_ERROR',
             message: err instanceof Error ? err.message : String(err),
@@ -259,7 +271,12 @@ export class DaemonServer {
 
     // Global lock-free daemon control methods
     if (req.method === 'ping') {
-      return { pong: true, pid: process.pid, openSessions: Array.from(this.sessions.keys()) };
+      return {
+        pong: true,
+        version: BP_VERSION,
+        pid: process.pid,
+        openSessions: Array.from(this.sessions.keys()),
+      };
     }
     if (req.method === 'shutdown') {
       setTimeout(() => {
@@ -324,7 +341,7 @@ export class DaemonServer {
           this.sessions.delete(targetId);
         }
         const extRelayUrl = this.hasActiveExtClient
-          ? `ws://127.0.0.1:${DEFAULT_EXT_RELAY_PORT}/cdp`
+          ? `ws://127.0.0.1:${DEFAULT_EXT_RELAY_PORT}/cdp?token=${this.extRelayToken}`
           : undefined;
         const attached = await BrowserSession.attach(attachParams, extRelayUrl);
         this.registerSession(targetId, attached);

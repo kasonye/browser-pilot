@@ -69,6 +69,59 @@ export function deserializeBiDiValue(rv: any): any {
   }
 }
 
+export function classifyBiDiResourceType(
+  url: string,
+  headersObj: Record<string, string>,
+  destination?: string,
+  initiatorType?: string
+): string {
+  const accept = (headersObj['Accept'] ?? headersObj['accept'] ?? '').toLowerCase();
+  const dest = (destination ?? headersObj['Sec-Fetch-Dest'] ?? headersObj['sec-fetch-dest'] ?? '').toLowerCase();
+
+  if (accept.includes('text/event-stream') || dest === 'eventsource') return 'EventSource';
+  if (/^wss?:\/\//i.test(url)) return 'WebSocket';
+
+  switch (dest) {
+    case 'script':
+    case 'worker':
+    case 'sharedworker':
+    case 'serviceworker':
+      return 'Script';
+    case 'style':
+      return 'Stylesheet';
+    case 'image':
+      return 'Image';
+    case 'font':
+      return 'Font';
+    case 'document':
+    case 'iframe':
+    case 'frame':
+      return 'Document';
+    case 'audio':
+    case 'video':
+    case 'media':
+      return 'Media';
+  }
+
+  const init = (initiatorType ?? '').toLowerCase();
+  if (init === 'xmlhttprequest') return 'XHR';
+  if (init === 'fetch') return 'Fetch';
+
+  // Fallback by static asset URL pathname extension so static files never trigger getResponseBody!
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+    if (/\.(?:png|jpe?g|gif|webp|svg|ico|bmp|avif)$/.test(pathname)) return 'Image';
+    if (/\.(?:css)$/.test(pathname)) return 'Stylesheet';
+    if (/\.(?:m?js|cjs|map)$/.test(pathname)) return 'Script';
+    if (/\.(?:woff2?|ttf|otf|eot)$/.test(pathname)) return 'Font';
+    if (/\.(?:mp4|webm|ogg|mp3|wav)$/.test(pathname)) return 'Media';
+  } catch {
+    // ignore malformed URL
+  }
+
+  return 'Fetch';
+}
+
 /**
  * Native W3C WebDriver BiDi <-> CdpMultiplexer Protocol Bridge.
  * Allows Browser-Pilot's entire Perception, Actuation, Guarded Micro-Batch, and Full-Stack Telemetry
@@ -83,9 +136,12 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
   private nextBiDiId = 1;
   private readonly pendingBiDi = new Map<
     number,
-    { resolve: (res: any) => void; reject: (err: Error) => void }
+    { resolve: (res: any) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
   >();
-  private readonly knownContexts = new Map<string, { url: string; title: string; isChild?: boolean }>();
+  private readonly knownContexts = new Map<
+    string,
+    { url: string; title: string; isChild?: boolean; parentContextId?: string }
+  >();
   private preloadSources: string[] = [];
   private dataCollectorId?: string;
   private activeInterceptId?: string;
@@ -192,13 +248,18 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
     }
   }
 
-  private callBiDi(method: string, params: Record<string, unknown> = {}): Promise<any> {
+  private callBiDi(method: string, params: Record<string, unknown> = {}, timeoutMs = 25_000): Promise<any> {
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new BpError('BROWSER_NOT_CONNECTED', 'Firefox BiDi WebSocket is closed'));
     }
     const id = this.nextBiDiId++;
     return new Promise((resolve, reject) => {
-      this.pendingBiDi.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pendingBiDi.delete(id)) {
+          reject(new BpError('CDP_TIMEOUT', `Firefox BiDi ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pendingBiDi.set(id, { resolve, reject, timer });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -222,6 +283,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
       const pending = this.pendingBiDi.get(msg.id);
       if (!pending) return;
       this.pendingBiDi.delete(msg.id);
+      clearTimeout(pending.timer);
       if (msg.type === 'error') {
         pending.reject(new Error(`${msg.error ?? 'bidi_error'}: ${msg.message ?? 'BiDi command failed'}`));
       } else {
@@ -238,7 +300,8 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
         case 'browsingContext.contextCreated': {
           const ctxId: string = p.context;
           if (!ctxId) break;
-          const isChild = Boolean(p.parent);
+          const parentContextId: string | undefined = typeof p.parent === 'string' && p.parent ? p.parent : undefined;
+          const isChild = Boolean(parentContextId);
           const info = {
             targetId: ctxId,
             type: isChild ? 'iframe' : 'page',
@@ -246,8 +309,9 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
             url: p.url ?? 'about:blank',
             attached: true,
           };
-          this.knownContexts.set(ctxId, { url: info.url, title: '', isChild });
+          this.knownContexts.set(ctxId, { url: info.url, title: '', isChild, parentContextId });
           this.emitToMux({
+            ...(parentContextId ? { sessionId: parentContextId } : {}),
             method: 'Target.attachedToTarget',
             params: {
               sessionId: ctxId,
@@ -308,7 +372,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
               params: {
                 targetInfo: {
                   targetId: ctxId,
-                  type: 'page',
+                  type: cur.isChild ? 'iframe' : 'page',
                   title: cur.title,
                   url: cur.url,
                   attached: true,
@@ -328,8 +392,8 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
               headersObj[h.name] = String(h.value.value);
             }
           }
-          const accept = (headersObj['Accept'] ?? headersObj['accept'] ?? '').toLowerCase();
-          const rType = accept.includes('text/event-stream') ? 'EventSource' : 'Fetch';
+          const reqUrl = String(req.url ?? '');
+          const rType = classifyBiDiResourceType(reqUrl, headersObj, req.destination, p.initiator?.type);
 
           this.emitToMux({
             sessionId: ctxId,
@@ -338,7 +402,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
               requestId: req.request,
               type: rType,
               request: {
-                url: req.url ?? '',
+                url: reqUrl,
                 method: req.method ?? 'GET',
                 headers: headersObj,
               },
@@ -408,27 +472,46 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
         case 'log.entryAdded': {
           const ctxId: string = p.source?.context;
           if (!ctxId) break;
-          if (p.level === 'error') {
-            if (p.type === 'javascript') {
-              this.emitToMux({
-                sessionId: ctxId,
-                method: 'Runtime.exceptionThrown',
-                params: {
-                  exceptionDetails: {
-                    text: p.text ?? 'Uncaught Error',
+          const topFrame = p.stackTrace?.callFrames?.[0];
+          const stackTrace = topFrame
+            ? {
+                callFrames: [
+                  {
+                    url: topFrame.url,
+                    lineNumber: typeof topFrame.lineNumber === 'number' ? topFrame.lineNumber : undefined,
                   },
+                ],
+              }
+            : undefined;
+
+          if (p.type === 'javascript' && p.level === 'error') {
+            this.emitToMux({
+              sessionId: ctxId,
+              method: 'Runtime.exceptionThrown',
+              params: {
+                exceptionDetails: {
+                  text: p.text ?? 'Uncaught Error',
+                  url: topFrame?.url,
+                  lineNumber: typeof topFrame?.lineNumber === 'number' ? topFrame.lineNumber : undefined,
                 },
-              });
-            } else {
-              this.emitToMux({
-                sessionId: ctxId,
-                method: 'Runtime.consoleAPICalled',
-                params: {
-                  type: 'error',
-                  args: [{ value: p.text ?? '' }],
-                },
-              });
-            }
+              },
+            });
+          } else {
+            const rawMethod = String(p.method ?? p.level ?? 'log').toLowerCase();
+            const consoleType = rawMethod === 'warn' ? 'warning' : rawMethod;
+            const args =
+              Array.isArray(p.args) && p.args.length > 0
+                ? p.args.map((a: any) => ({ value: deserializeBiDiValue(a) }))
+                : [{ value: p.text ?? '' }];
+            this.emitToMux({
+              sessionId: ctxId,
+              method: 'Runtime.consoleAPICalled',
+              params: {
+                type: consoleType,
+                args,
+                ...(stackTrace ? { stackTrace } : {}),
+              },
+            });
           }
           break;
         }
@@ -569,6 +652,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
       case 'Debugger.resume':
       case 'Emulation.clearDeviceMetricsOverride':
       case 'Page.setDownloadBehavior':
+      case 'Page.setInterceptFileChooserDialog':
         return {};
 
       case 'DOMSnapshot.captureSnapshot':
@@ -712,6 +796,10 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
             String(p.requestId),
             Buffer.from(b64Body, 'base64').toString('utf8')
           );
+          if (this.mockedBodies.size > 100) {
+            const oldestKey = this.mockedBodies.keys().next().value;
+            if (oldestKey !== undefined) this.mockedBodies.delete(oldestKey);
+          }
         }
         await this.callBiDi('network.provideResponse', {
           request: p.requestId,
@@ -1060,6 +1148,7 @@ export class FirefoxBiDiBridgeTransport implements CdpTransport {
     if (this.closed) return;
     this.closed = true;
     for (const p of this.pendingBiDi.values()) {
+      clearTimeout(p.timer);
       p.reject(new Error('Closing BiDi transport'));
     }
     this.pendingBiDi.clear();

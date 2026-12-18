@@ -35,6 +35,7 @@ export interface ActionCommand {
   deltaX?: number;
   deltaY?: number;
   scrollToFind?: string;
+  scrollMaxSteps?: number;
   waitForText?: string;
   waitForHidden?: string;
   waitForUrl?: string;
@@ -247,6 +248,8 @@ export interface SessionOpenParams {
   sessionId?: string;
   url?: string;
   role?: string;
+  ephemeral?: boolean;
+  baselineDir?: string;
   headless?: boolean;
   pace?: ActionPace;
   browserChannel?: 'chrome' | 'msedge' | 'chromium' | 'firefox';
@@ -312,6 +315,7 @@ export interface DaemonRequest {
 export interface DaemonResponse<T = unknown> {
   id: string;
   ok: boolean;
+  version?: string;
   result?: T;
   error?: {
     code: string;

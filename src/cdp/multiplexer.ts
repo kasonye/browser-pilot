@@ -31,14 +31,16 @@ export interface AttachedTargetSession {
 export class CdpSession extends EventEmitter {
   public readonly sessionId?: string;
   public targetInfo?: TargetInfo;
+  public parentSessionId?: string;
   private readonly mux: CdpMultiplexer;
 
-  constructor(mux: CdpMultiplexer, sessionId?: string, targetInfo?: TargetInfo) {
+  constructor(mux: CdpMultiplexer, sessionId?: string, targetInfo?: TargetInfo, parentSessionId?: string) {
     super();
     this.setMaxListeners(100);
     this.mux = mux;
     this.sessionId = sessionId;
     this.targetInfo = targetInfo;
+    this.parentSessionId = parentSessionId;
   }
 
   send<T = any>(method: string, params?: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
@@ -106,7 +108,7 @@ export class CdpMultiplexer extends EventEmitter {
 
       // Maintain attached sessions registry automatically
       if (msg.method === 'Target.attachedToTarget' && params.sessionId) {
-        const sub = this.getOrCreateSession(params.sessionId, params.targetInfo);
+        const sub = this.getOrCreateSession(params.sessionId, params.targetInfo, sessionId);
         // Always release any newly attached target immediately so shared-renderer opener pages never pause
         sub.send('Runtime.runIfWaitingForDebugger').catch(() => {});
         this.emit('targetAttached', sub, Boolean(params.waitingForDebugger));
@@ -156,13 +158,14 @@ export class CdpMultiplexer extends EventEmitter {
     this.emit('close', err);
   }
 
-  getOrCreateSession(sessionId: string, targetInfo?: TargetInfo): CdpSession {
+  getOrCreateSession(sessionId: string, targetInfo?: TargetInfo, parentSessionId?: string): CdpSession {
     let session = this.sessions.get(sessionId);
     if (!session) {
-      session = new CdpSession(this, sessionId, targetInfo);
+      session = new CdpSession(this, sessionId, targetInfo, parentSessionId);
       this.sessions.set(sessionId, session);
-    } else if (targetInfo) {
-      session.targetInfo = targetInfo;
+    } else {
+      if (targetInfo) session.targetInfo = targetInfo;
+      if (parentSessionId) session.parentSessionId = parentSessionId;
     }
     return session;
   }
@@ -179,8 +182,14 @@ export class CdpMultiplexer extends EventEmitter {
     return Array.from(this.sessions.values()).filter((s) => s.targetInfo?.type === 'page');
   }
 
-  getChildFrameSessions(): CdpSession[] {
-    return Array.from(this.sessions.values()).filter((s) => s.targetInfo?.type === 'iframe');
+  getChildFrameSessions(parentSessionId?: string): CdpSession[] {
+    return Array.from(this.sessions.values()).filter((s) => {
+      if (s.targetInfo?.type !== 'iframe') return false;
+      if (!parentSessionId) return true;
+      // Include iframes explicitly attached under parentSessionId, or root-attached iframes
+      // (whose exact tab ownership will be validated via resolveOopIframeOffset)
+      return !s.parentSessionId || s.parentSessionId === parentSessionId;
+    });
   }
 
   send<T = any>(

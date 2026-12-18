@@ -8,7 +8,7 @@ import { TrajectoryReporter } from '../causal/reporter.js';
 import { TelemetryMonitor } from '../causal/telemetry.js';
 import { launchManagedFirefox } from '../bidi/firefox-launcher.js';
 import { attachExistingBrowser } from '../cdp/connector.js';
-import { launchManagedBrowser } from '../cdp/launcher.js';
+import { getBrowserPilotHome, launchManagedBrowser } from '../cdp/launcher.js';
 import type { CdpMultiplexer, CdpSession } from '../cdp/multiplexer.js';
 import { INPAGE_BUNDLE_SOURCE } from '../inpage/generated-bundle.js';
 import { PerceptionEngine } from '../perception/fusion.js';
@@ -77,6 +77,8 @@ export class BrowserSession {
     role: string;
     mux: CdpMultiplexer;
     cleanupFn: () => Promise<void>;
+    downloadDir?: string;
+    baselineDir?: string;
     viewport?: { width: number; height: number };
     applyViewportEmulation?: boolean;
     ignoreHTTPSErrors?: boolean;
@@ -92,9 +94,13 @@ export class BrowserSession {
     this.viewport = params.viewport;
     this.applyViewportEmulation = Boolean(params.applyViewportEmulation);
     this.ignoreHTTPSErrors = params.ignoreHTTPSErrors !== false;
-    this.downloadDir = path.join(os.homedir(), '.browser-pilot', 'downloads', params.id);
-    this.baselineDir = path.join(os.homedir(), '.browser-pilot', 'baselines');
-    fs.mkdirSync(this.downloadDir, { recursive: true });
+    const safeId = params.id.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const bpHome = getBrowserPilotHome();
+    this.downloadDir = params.downloadDir ?? path.join(bpHome, 'downloads', safeId);
+    this.baselineDir = params.baselineDir ?? path.join(bpHome, 'baselines');
+    if (this.mode === 'managed') {
+      fs.mkdirSync(this.downloadDir, { recursive: true });
+    }
     fs.mkdirSync(this.baselineDir, { recursive: true });
 
     this.perception = new PerceptionEngine();
@@ -148,6 +154,8 @@ export class BrowserSession {
       role,
       mux: launched.mux,
       cleanupFn: launched.close,
+      downloadDir: launched.downloadDir,
+      baselineDir: params.baselineDir,
       viewport,
       // Only override device metrics in headless mode or when caller explicitly specifies a custom viewport.
       // Never distort native responsive window dimensions or trigger InspectorOverlay in normal headed mode!
@@ -189,14 +197,20 @@ export class BrowserSession {
   }
 
   private async bootstrapTargets(urlFilter?: string): Promise<void> {
-    this.telemetry.attachRootSession(this.mux.rootSession, this.downloadDir);
-    await this.mux.rootSession
-      .send('Browser.setDownloadBehavior', {
-        behavior: 'allowAndName',
-        downloadPath: path.resolve(this.downloadDir),
-        eventsEnabled: true,
-      })
-      .catch(() => {});
+    // Only redirect browser downloads in managed sessions — never hijack the user's daily Chrome downloads in attach mode!
+    this.telemetry.attachRootSession(
+      this.mux.rootSession,
+      this.mode === 'managed' ? this.downloadDir : undefined
+    );
+    if (this.mode === 'managed') {
+      await this.mux.rootSession
+        .send('Browser.setDownloadBehavior', {
+          behavior: 'allowAndName',
+          downloadPath: path.resolve(this.downloadDir),
+          eventsEnabled: true,
+        })
+        .catch(() => {});
+    }
     await this.mux.rootSession.send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
     await this.mux.rootSession
       .send('Target.setAutoAttach', {

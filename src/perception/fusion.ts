@@ -98,7 +98,7 @@ export class PerceptionEngine {
         .send('Runtime.evaluate', {
           expression: `window.__bp.scrollToFind(${JSON.stringify(options.scrollToFind)}, ${
             scopeBinding ? scopeBinding.bpId : 'undefined'
-          })`,
+          }, ${options.scrollMaxSteps ?? 60})`,
           awaitPromise: true,
           returnByValue: true,
         })
@@ -144,20 +144,33 @@ export class PerceptionEngine {
       }
     }
 
-    // Step 2: Parallel CDP DOMSnapshot, AXTree & C++ DOMDebugger.getEventListeners (skipped on Firefox BiDi!)
+    // Step 2: Parallel CDP DOMSnapshot (zero wasted computedStyles/paintOrder!), AXTree & C++ DOMDebugger.getEventListeners.
+    // Skipped on Firefox BiDi; intermediate lightweight batch scans skip heavy AXTree & C++ listener sweeps!
     const [domSnapRes, axTreeRes, cdpListenersMap] = mux.isBiDi
       ? [null, { nodes: [] }, new Map<number, Set<ActionTrigger>>()]
-      : await Promise.all([
-          pageSession
-            .send<any>('DOMSnapshot.captureSnapshot', {
-              computedStyles: ['display', 'visibility', 'pointer-events'],
-              includePaintOrder: true,
-              includeDOMRects: false,
-            })
-            .catch(() => null),
-          pageSession.send<{ nodes?: any[] }>('Accessibility.getFullAXTree').catch(() => ({ nodes: [] })),
-          this.collectCdpSubtreeListeners(pageSession),
-        ]);
+      : options.lightweight
+        ? await Promise.all([
+            pageSession
+              .send<any>('DOMSnapshot.captureSnapshot', {
+                computedStyles: [],
+                includePaintOrder: false,
+                includeDOMRects: false,
+              })
+              .catch(() => null),
+            Promise.resolve({ nodes: [] }),
+            Promise.resolve(new Map<number, Set<ActionTrigger>>()),
+          ])
+        : await Promise.all([
+            pageSession
+              .send<any>('DOMSnapshot.captureSnapshot', {
+                computedStyles: [],
+                includePaintOrder: false,
+                includeDOMRects: false,
+              })
+              .catch(() => null),
+            pageSession.send<{ nodes?: any[] }>('Accessibility.getFullAXTree').catch(() => ({ nodes: [] })),
+            this.collectCdpSubtreeListeners(pageSession),
+          ]);
 
     // Map data-bp-id -> { backendNodeId, paintOrder, frameId } & propagate TBODY/TABLE delegated dblclick!
     const bpIdToCdp = new Map<number, CdpDomSnapshotNode>();
@@ -407,8 +420,8 @@ export class PerceptionEngine {
       this.refFingerprints.set(ref, fingerprint);
     }
 
-    // Also scan any Out-Of-Process cross-origin iframes attached via Target.setAutoAttach
-    const oopFrameSessions = mux.getChildFrameSessions();
+    // Also scan Out-Of-Process cross-origin iframes strictly scoped to THIS active pageSession
+    const oopFrameSessions = mux.getChildFrameSessions(pageSession.sessionId);
     for (const childSession of oopFrameSessions) {
       await this.scanOopChildFrame(pageSession, childSession, semanticNodes);
     }
@@ -425,8 +438,17 @@ export class PerceptionEngine {
     const focusedRef = probeData.focusedBpId ? bpIdToRefLocal.get(probeData.focusedBpId) : undefined;
 
     const isSameUrl = this.lastUrl === probeData.url && this.lastNodes.length > 0;
-    const useDelta = !options.full && !options.find && !options.scopeRef && isSameUrl;
-    const delta = useDelta ? computeSnapshotDelta(this.lastNodes, semanticNodes) : undefined;
+    let useDelta = !options.full && !options.find && !options.scopeRef && isSameUrl;
+    let delta = useDelta ? computeSnapshotDelta(this.lastNodes, semanticNodes) : undefined;
+
+    // Auto-promote huge SPA in-page view swaps (>60% churn & >40 changes) to Full mode for cleaner spatial reading
+    if (useDelta && delta && semanticNodes.length >= 12) {
+      const churn = delta.added.length + delta.changed.length + delta.removedRefs.length;
+      if (churn > Math.max(40, Math.floor(semanticNodes.length * 0.6))) {
+        useDelta = false;
+        delta = undefined;
+      }
+    }
 
     this.lastUrl = probeData.url;
     this.lastNodes = semanticNodes;
@@ -573,9 +595,18 @@ export class PerceptionEngine {
   public async resolveOopIframeOffset(
     parentPageSession: CdpSession,
     childSession: CdpSession
-  ): Promise<{ x: number; y: number }> {
+  ): Promise<{ x: number; y: number } | null> {
     const frameTargetId = childSession.targetInfo?.targetId;
     const childUrl = childSession.targetInfo?.url ?? '';
+
+    // Fast reject: if child iframe explicitly belongs to a different page session, do NOT leak it into this tab!
+    if (
+      childSession.parentSessionId &&
+      parentPageSession.sessionId &&
+      childSession.parentSessionId !== parentPageSession.sessionId
+    ) {
+      return null;
+    }
 
     // Strategy 1: CDP DOM.getFrameOwner -> DOM.getBoxModel (exact content quad in top-level viewport)
     if (frameTargetId) {
@@ -620,7 +651,8 @@ export class PerceptionEngine {
       }
     }
 
-    return { x: 0, y: 0 };
+    // Neither owner frame nor matching <iframe src> exists in parentPageSession -> belongs to another tab!
+    return null;
   }
 
   private async scanOopChildFrame(
@@ -629,18 +661,18 @@ export class PerceptionEngine {
     outNodes: SemanticNode[]
   ): Promise<void> {
     try {
+      const offset = await this.resolveOopIframeOffset(parentPageSession, childSession);
+      if (!offset) return;
+
       await this.ensureInPageRuntime(childSession);
-      const [offset, evalRes] = await Promise.all([
-        this.resolveOopIframeOffset(parentPageSession, childSession),
-        childSession.send<{ result?: { value?: InPageScanPayload } }>(
-          'Runtime.evaluate',
-          {
-            expression: 'window.__bp.scan(true)',
-            returnByValue: true,
-          },
-          4000
-        ),
-      ]);
+      const evalRes = await childSession.send<{ result?: { value?: InPageScanPayload } }>(
+        'Runtime.evaluate',
+        {
+          expression: 'window.__bp.scan(true)',
+          returnByValue: true,
+        },
+        4000
+      );
       const payload = evalRes.result?.value;
       if (!payload || payload.nodes.length === 0) return;
 

@@ -54,12 +54,12 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
 ### 2. 4-Way Perception Fusion, First-Turn Gesture Introspection & Incremental Diffs
 - Merges **CDP `DOMSnapshot` (`paintOrders` Z-stacking)** + **`Accessibility.getFullAXTree`** + **C++ `DOMDebugger.getEventListeners` Subtree Introspection** + **In-Page Framework Probe** (detecting React `__reactProps$`/`__reactFiber$`, Vue 3 `_vei` & Vue 2, native `addEventListener`, and table `TBODY/TABLE` delegation).
 - **Zero-Guesswork Gesture Affordance Tags (`[dblclick-only]`, `[click/dblclick]`, `[rightclick-menu]`, `[hover-only]`)**: Explicitly surfaces double-click vs single-click row/card affordances in snapshots on Turn #1 (so agents never waste a failed `click` before trying `dblclick`), automatically upgrades accidental `click` calls on `[dblclick-only]` targets, and solves row safe-points that avoid nested inline Delete/Download buttons.
-- **6-Point Blink Hit-Test (Shadow DOM Piercing) & Cross-Origin Iframe Matrix Alignment**: Recursively pierces Open Shadow DOM (`deepElementFromPoint`) and cross-realm same-origin iframes, filters out background controls blocked by modal backdrops, shifts click coordinates to an unoccluded quadrant when a floating badge covers an element's center, and preserves live viewport offsets across out-of-process (`OOP`) iframes even after scrolling.
-- **Pattern-Aware Table Folding & Incremental Deltas (80%–90% Token Reduction)**: Collapses homogeneous middle rows of large data tables (preserving headers, sample rows, and post-table pagination controls; override via `--no-fold`), and emits compact **Incremental Structural Deltas** on in-page interactions.
+- **6-Point Blink Hit-Test (Open & Closed Shadow DOM Piercing) & Nested Iframe Matrix Alignment**: Recursively pierces both Open and Closed Shadow DOM (`attachShadow` preload hook + `deepElementFromPoint`) and arbitrarily nested same-origin iframes (`frameElement` accumulation), filters out background controls blocked by modal backdrops, shifts click coordinates to an unoccluded quadrant when a floating badge covers an element's center, and strictly isolates out-of-process (`OOP`) iframes per owning tab with zero cross-tab leakage.
+- **Pattern-Aware Table Folding, Smart Delta Promotion & Reflow-Free Scanning (80%–90% Token Reduction)**: Batches `data-bp-id` attribute stamps after layout reads to avoid forced reflows, collapses homogeneous middle rows of large data tables (preserving headers, sample rows, and post-table pagination controls; override via `--no-fold`), emits compact **Incremental Structural Deltas** (auto-promoting massive view swaps to clean full snapshots), and accelerates intermediate micro-batch steps with lightweight scans.
 
 ### 3. Framework-Safe Physical Actuation, Portal Select & Self-Healing Batches
-- **1-Step Custom Portal Combobox Resolution**: Calling `select` on non-native `<div role="combobox">` / AntD / MUI / Radix dropdowns automatically opens the trigger, waits for the floating portal listbox to mount, scrolls/matches the option, and clicks it in one atomic command.
-- **React `_valueTracker` Sync, Editor APIs & Physical Keystroke Fallback**: Synchronizes native prototype setters with React internal value trackers, probes TinyMCE/Quill editor instances directly, and automatically falls back to a physical `Ctrl+A -> Backspace -> KeyDown/KeyUp` keystroke stream for masked/date inputs that reject direct `.value` assignment.
+- **1-Step Searchable & Async Portal Combobox Resolution**: Calling `select` on non-native `<div role="combobox">` / AntD / MUI / Radix dropdowns (including Shadow DOM and searchable async pickers) automatically opens the trigger, types a filter query when a search input is present, waits for async options to mount, scrolls/matches the option, and clicks it in one atomic command.
+- **React `_valueTracker` Sync, Editor APIs, Dynamic File Chooser, Unicode Keystrokes & HTML5 DnD Fallback**: Synchronizes native prototype setters with React internal value trackers, probes TinyMCE/Quill editor instances directly, intercepts dynamically created detached `<input type="file">` choosers (`Page.setInterceptFileChooserDialog`), uses Unicode/CJK-safe `Input.insertText` + ASCII physical keystroke fallback for masked inputs, and synthesizes HTML5 `DragEvent` `DataTransfer` sequences when synthetic mouse drags don't open OS drag sessions.
 - **Guarded Micro-Batching with Semantic `ref` Self-Healing**: Execute multi-field form sequences in a single agent turn. Automatically heals detached `ref`s across React subtree unmount/remount cycles via semantic fingerprints, while a sub-millisecond circuit breaker halts immediately on unexpected modals or API errors.
 - **Human-Like Pointer Cursor & Progressive Typing Choreography**: In headed mode (`--pace human` by default, or `--pace slow` for live demos / `--pace fast` for instant speed), renders a realistic OS-style arrow mouse pointer SVG that glides smoothly across fields, dips naturally on click with a soft blue ripple, streams text character-by-character with live caret progression, and pauses naturally between form fields (automatically hidden during screenshots; `0ms` overhead in headless mode).
 
@@ -68,7 +68,7 @@ External AI Agent (GitHub Copilot / Claude Code / Codex / OpenCode / Cursor / An
 - **Spinner & SSE-Immune Adaptive Quiescence**: Tracks causal non-streaming `fetch/XHR` requests + transient loading spinners (`[aria-busy="true"]`, `.spinner-border`, `.ant-spin-spinning`) + two-frame `requestAnimationFrame` DOM stability (`~32ms`), never hanging on persistent `EventSource` (SSE) or `WebSocket` connections.
 - **Full-Stack Error Sniffing & Zero-Token UI Smell Scanner**: Every action receipt surfaces `HTTP 4xx/5xx`, uncaught console errors, **HTTP 200 JSON Soft-API & GraphQL `errors[]` Errors** (with sensitive header redaction and monotonic ring-buffer checkpoints), full console/WebSocket inspection (`bp console`, `bp ws`), and automatic `< 1.5ms` frontend rendering smell detection (`undefined` / `NaN` / `[object Object]` / `Invalid Date` template leaks, broken `<img>` assets, unintended horizontal page overflow, and overlapping buttons).
 - **Scoped Dual-Engine Live Network Mocking & Fault Chaos (`bp mock`)**: Dynamically intercept only matching URL patterns across both Chromium CDP and Firefox WebDriver BiDi (zero overhead on static assets) to simulate `503` outages, network aborts, latency spikes, and `--once` single-shot transient failures—plus 1-command responsive mobile, dark-mode, offline, timezone, and locale emulation (`bp emulate`).
-- **CSP-Immune Pure-Node Visual Diff with Dynamic Masking, Conditional Waits, Combo Keys & Production `.spec.ts` Compiler (`v0.7`)**: Compare viewport baselines pixel-by-pixel using a zero-dependency pure Node.js PNG engine (`node:zlib`) immune to strict `img-src 'self'` CSPs with `--mask` dynamic region exclusion; wait locally on `--wait-text`/`--wait-hidden`/`--wait-url`/`--wait-response` and virtual-scroll `--scroll-find`; dispatch modifier combos (`Control+K`, `Shift+Tab`) and `(x, y)` Canvas clicks; stream SoM/diff screenshots as native MCP `image` blocks; and compile verified trajectories (with password redaction + `dialog`/`route` mocks) into runnable Playwright `.spec.ts` suites.
+- **CSP-Immune Pure-Node Visual Diff with Dynamic Masking, Deep Conditional Waits, Hardened Relay & Ephemeral Hygiene (`v0.8`)**: Compare viewport baselines pixel-by-pixel using a zero-dependency pure Node.js PNG engine (`node:zlib`) immune to strict `img-src 'self'` CSPs with `--mask` dynamic region exclusion; wait locally across Shadow DOM & iframes on `--wait-text`/`--wait-hidden`/`--wait-url`/`--wait-response` and wrap-around/horizontal `--scroll-find`; auto-redact sensitive JSON/form request bodies (`password`, `token`, `apiKey`), authenticate local MV3 extension `/cdp` relays with per-daemon secret tokens (with multi-tab + auto-reconnect support), auto-upgrade stale idle daemons on version mismatch, stream accurate magic-byte MIME MCP `image` blocks, launch zero-clutter `--ephemeral` sessions (`bp cleanup`), and compile verified trajectories into runnable Playwright `.spec.ts` suites.
 
 ---
 
@@ -179,12 +179,12 @@ Browser-Pilot supports three connection modes:
 
 ```bash
 # Session, Device Emulation & Tab Management (Chrome / Edge / Chromium / Firefox)
-bp open [url] [-s <session>] [--role <name>] [--headless] [--channel chrome|msedge|chromium|firefox]
+bp open [url] [-s <session>] [--role <name>] [--ephemeral] [--viewport <WxH>] [--headless] [--channel chrome|msedge|chromium|firefox]
 bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--filter <urlSubstr>] [-s <session>]
 bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>]
 bp tabs | bp tab-switch <indexOrUrl> | bp tab-new [url] [-s <session>]
 bp state-save [auth.json] | bp state-load <auth.json> [-s <session>]
-bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
+bp sessions | bp close [-s <session>] [--all] | bp cleanup [--tests-only | --all] [--dry-run] | bp daemon-stop
 
 # 4-Way Perception & Set-of-Mark Visuals
 bp obs [--full] [--no-fold] [--scope <ref>] [--find <query>] [--scroll-find <query>] [--som ./artifacts/som.webp] [-s <session>]
@@ -237,7 +237,7 @@ Instead of polluting the model context with dozens of granular tools, `bp-mcp` e
 ```bash
 npm run build       # Bundle in-page micro-kernel + daemon + CLI + MCP + MV3 extension
 npm run typecheck   # Strict TypeScript compiler check
-npm test            # Run unit tests + 21-scenario Chromium CDP & 10-scenario Firefox BiDi Torture Suites
+npm test            # Run unit tests + 22-scenario Chromium CDP & 11-scenario Firefox BiDi Torture Suites
 ```
 
 ## License

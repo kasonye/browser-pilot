@@ -23,9 +23,9 @@ description: 'Drive a real live browser interactively like a human QA engineer u
 
 ### 1. Open or Attach Session
 \`\`\`bash
-# Launch fast persistent browser session (Chromium CDP by default, or --channel firefox for native Firefox BiDi)
+# Launch fast persistent browser session (Chromium CDP by default, or --channel firefox for native Firefox BiDi; add --ephemeral for auto-cleaned temp profile)
 ${cliCommand} open http://localhost:3000 --role reviewer
-${cliCommand} open http://localhost:3000 --channel firefox --role reviewer
+${cliCommand} open http://localhost:3000 --channel firefox --ephemeral
 
 # Or attach directly to user's already-authenticated Chrome 144+ / Extension
 ${cliCommand} attach --chrome
@@ -82,6 +82,7 @@ ${cliCommand} console --level warn
 ${cliCommand} ws --last 20
 ${cliCommand} report --out ./reports/qa-report.html --export-spec ./e2e/flow.spec.ts
 ${cliCommand} close
+${cliCommand} cleanup --tests-only
 \`\`\`
 `;
 }

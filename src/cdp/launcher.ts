@@ -8,11 +8,32 @@ import type { SessionOpenParams } from '../protocol/ipc.js';
 import { CdpMultiplexer } from './multiplexer.js';
 import { PipeTransport } from './transport.js';
 
+export function getBrowserPilotHome(): string {
+  return process.env.BP_HOME ? path.resolve(process.env.BP_HOME) : path.join(os.homedir(), '.browser-pilot');
+}
+
+export function removeDirBestEffort(dirPath: string): void {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+      return;
+    } catch {
+      // On Windows, browser child processes may hold file handles briefly after exit
+      const until = Date.now() + 80 * (attempt + 1);
+      while (Date.now() < until) {
+        // brief synchronous wait only during teardown
+      }
+    }
+  }
+}
+
 export interface LaunchedBrowser {
   process: ChildProcess;
   mux: CdpMultiplexer;
   executablePath: string;
   userDataDir: string;
+  downloadDir?: string;
+  ephemeralRoot?: string;
   close: () => Promise<void>;
 }
 
@@ -110,10 +131,23 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
       ? options.browserChannel
       : 'chrome';
   const executablePath = discoverBrowserBinary(ch, options.executablePath);
-  const baseProfileRoot = path.join(os.homedir(), '.browser-pilot', 'profiles');
   const safeRole = (options.role ?? options.sessionId ?? 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const userDataDir = path.join(baseProfileRoot, safeRole);
-  fs.mkdirSync(userDataDir, { recursive: true });
+
+  let ephemeralRoot: string | undefined;
+  let userDataDir: string;
+  let downloadDir: string | undefined;
+
+  if (options.ephemeral) {
+    ephemeralRoot = fs.mkdtempSync(path.join(os.tmpdir(), `bp-ephemeral-${safeRole}-`));
+    userDataDir = path.join(ephemeralRoot, 'profile');
+    downloadDir = path.join(ephemeralRoot, 'downloads');
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(downloadDir, { recursive: true });
+  } else {
+    const baseProfileRoot = path.join(getBrowserPilotHome(), 'profiles');
+    userDataDir = path.join(baseProfileRoot, safeRole);
+    fs.mkdirSync(userDataDir, { recursive: true });
+  }
 
   const width = options.viewport?.width ?? 1440;
   const height = options.viewport?.height ?? 900;
@@ -214,8 +248,18 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
       await mux.rootSession.send('Browser.close', undefined, 1500).catch(() => {});
     } finally {
       await mux.close();
-      if (!child.killed) {
+      if (!child.killed && child.exitCode === null) {
         child.kill();
+      }
+      if (ephemeralRoot) {
+        await Promise.race([
+          new Promise<void>((res) => {
+            if (child.exitCode !== null) res();
+            else child.once('exit', () => res());
+          }),
+          new Promise<void>((res) => setTimeout(res, 600)),
+        ]);
+        removeDirBestEffort(ephemeralRoot);
       }
     }
   };
@@ -225,6 +269,8 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
     mux,
     executablePath,
     userDataDir,
+    downloadDir,
+    ephemeralRoot,
     close,
   };
 }

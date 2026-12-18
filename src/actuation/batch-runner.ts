@@ -100,7 +100,10 @@ export class GuardedBatchRunner {
       }
 
       try {
-        const receipt = await this.actuator.execute(pageSession, step);
+        const isIntermediateStep = i < steps.length - 1;
+        const receipt = await this.actuator.execute(pageSession, step, {
+          lightweightSnapshot: isIntermediateStep,
+        });
         stepReceipts.push(receipt);
       } catch (err) {
         circuitBrokenAt = {
@@ -112,7 +115,7 @@ export class GuardedBatchRunner {
     }
 
     const finalSnapshot =
-      stepReceipts.length > 0
+      stepReceipts.length > 0 && !circuitBrokenAt
         ? stepReceipts[stepReceipts.length - 1].snapshot
         : await this.perception.captureSnapshot(this.mux, pageSession);
 

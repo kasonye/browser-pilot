@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DaemonClient } from '../daemon/client.js';
+import { detectImageMimeType } from '../perception/visual-diff.js';
 import { BpError } from '../protocol/errors.js';
 import { BP_VERSION } from '../protocol/version.js';
 
@@ -53,10 +54,19 @@ const TOOLS_DEFINITION = [
         sessionId: { type: 'string', description: 'Session identifier (default: "default")' },
         url: { type: 'string', description: 'Initial URL for open or new_tab' },
         role: { type: 'string', description: 'Persistent profile role name (e.g. "admin", "reviewer")' },
+        ephemeral: {
+          type: 'boolean',
+          description: 'Use an isolated temp profile/download dir auto-deleted on close (zero disk clutter)',
+        },
         channel: {
           type: 'string',
           enum: ['chrome', 'msedge', 'chromium', 'firefox'],
           description: 'Browser engine channel (Chromium CDP or native Firefox WebDriver BiDi)',
+        },
+        executablePath: { type: 'string', description: 'Optional explicit path to Chrome/Edge/Firefox binary' },
+        viewport: {
+          type: 'object',
+          description: 'Optional custom viewport { width, height, deviceScaleFactor?, mobile? } for open or emulate',
         },
         headless: { type: 'boolean', description: 'Run headless (default false so user can watch live)' },
         ignoreHTTPSErrors: {
@@ -65,6 +75,8 @@ const TOOLS_DEFINITION = [
         },
         attachMode: { type: 'string', enum: ['chrome-auto', 'extension', 'cdp-url', 'firefox-bidi'] },
         cdpUrl: { type: 'string' },
+        targetUrlFilter: { type: 'string', description: 'URL substring to pick initial active tab on attach' },
+        all: { type: 'boolean', description: 'When true on close, close ALL open browser sessions' },
         tabTarget: { type: 'string', description: 'Tab index or URL substring for switch_tab' },
         stateFile: { type: 'string', description: 'Path to auth state JSON file' },
         device: { type: 'string', enum: ['desktop', 'tablet', 'mobile'], description: 'Device preset for emulate' },
@@ -79,6 +91,8 @@ const TOOLS_DEFINITION = [
         },
         dialogAction: { type: 'string', enum: ['accept', 'dismiss'], description: 'Policy for next alert/confirm/prompt' },
         promptText: { type: 'string', description: 'Text input for window.prompt() dialog' },
+        dialogOnce: { type: 'boolean', description: 'Whether dialog policy auto-clears after 1 dialog (default true)' },
+        dialogClear: { type: 'boolean', description: 'Clear active dialog policy back to default' },
         baselineName: { type: 'string', description: 'Visual baseline name for save_baseline / diff_baseline' },
         maskRefs: {
           type: 'array',
@@ -115,6 +129,14 @@ const TOOLS_DEFINITION = [
         scrollToFind: {
           type: 'string',
           description: 'Auto-scroll virtualized list/container in 1 turn until matching text mounts into DOM',
+        },
+        scrollMaxSteps: {
+          type: 'number',
+          description: 'Max scroll steps for scrollToFind (default 60, up to 250)',
+        },
+        maxNodes: {
+          type: 'number',
+          description: 'Optional cap on formatted snapshot items (default 250)',
         },
         somPath: { type: 'string', description: 'Optional file path to save Set-of-Mark [eN] annotated WebP/PNG screenshot' },
         inlineImage: {
@@ -171,12 +193,16 @@ const TOOLS_DEFINITION = [
         value: { type: 'string', description: 'Text to fill/type, option to select, key/combo (e.g. "Control+K"), URL, or JS expression' },
         files: { type: 'array', items: { type: 'string' }, description: 'File paths for upload' },
         submit: { type: 'boolean', description: 'Press Enter after fill/type' },
+        deltaX: { type: 'number', description: 'For op="scroll": horizontal wheel delta in pixels' },
+        deltaY: { type: 'number', description: 'For op="scroll": vertical wheel delta in pixels (negative scrolls up)' },
         scrollToFind: { type: 'string', description: 'For op="scroll": step-scroll container until text appears' },
+        scrollMaxSteps: { type: 'number', description: 'Max steps for scrollToFind (default 60)' },
         waitForText: { type: 'string', description: 'For op="wait": poll locally until visible text appears' },
         waitForHidden: { type: 'string', description: 'For op="wait": poll locally until text disappears' },
         waitForUrl: { type: 'string', description: 'For op="wait": poll locally until URL includes substring' },
         waitForResponse: { type: 'string', description: 'For op="wait": poll locally until matching API response finishes' },
         timeoutMs: { type: 'number', description: 'Optional timeout in ms for conditional wait or navigation' },
+        expectEffect: { type: 'boolean', description: 'Set false to skip NO_EFFECT causal verification for non-mutating clicks' },
         noRetry: { type: 'boolean', description: 'Disable automatic 1x NO_EFFECT retry on non-idempotent buttons' },
         stepNote: { type: 'string', description: 'Human-readable test step description for HTML report' },
         steps: {
@@ -300,10 +326,9 @@ function sendJsonRpc(msg: Record<string, unknown>): void {
 function readImageAsMcpBlock(filePath: string): McpContentBlock | null {
   try {
     if (!fs.existsSync(filePath)) return null;
-    const ext = path.extname(filePath).toLowerCase();
-    const mimeType =
-      ext === '.png' ? 'image/png' : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/webp';
-    const data = fs.readFileSync(filePath).toString('base64');
+    const buf = fs.readFileSync(filePath);
+    const mimeType = detectImageMimeType(buf, path.extname(filePath));
+    const data = buf.toString('base64');
     return { type: 'image', data, mimeType };
   } catch {
     return null;
@@ -330,10 +355,13 @@ async function handleToolCall(
               sessionId: sid,
               url: args.url,
               role: args.role,
+              ephemeral: args.ephemeral,
               headless: args.headless,
               ignoreHTTPSErrors: args.ignoreHTTPSErrors,
               pace: args.pace,
               browserChannel: args.channel,
+              executablePath: args.executablePath,
+              viewport: args.viewport,
             },
             sid
           );
@@ -343,7 +371,13 @@ async function handleToolCall(
           const targetSid = args.sessionId ?? 'live';
           const r = await client.call(
             'session.attach',
-            { sessionId: targetSid, mode: args.attachMode ?? 'chrome-auto', cdpUrl: args.cdpUrl, pace: args.pace },
+            {
+              sessionId: targetSid,
+              mode: args.attachMode ?? 'chrome-auto',
+              cdpUrl: args.cdpUrl,
+              targetUrlFilter: args.targetUrlFilter,
+              pace: args.pace,
+            },
             targetSid
           );
           return textResult(`[Attached "${r.sessionId}"]\n${r.snapshot.formatted}`);
@@ -377,6 +411,7 @@ async function handleToolCall(
             'session.emulate',
             {
               device: args.device,
+              viewport: args.viewport,
               colorScheme: args.colorScheme,
               offline: args.offline,
               timezoneId: args.timezoneId,
@@ -391,9 +426,10 @@ async function handleToolCall(
           const pol = await client.call(
             'session.dialog',
             {
+              clear: args.dialogClear,
               action: args.dialogAction ?? 'accept',
               promptText: args.promptText,
-              once: true,
+              once: args.dialogOnce !== undefined ? args.dialogOnce : true,
             },
             sid
           );
@@ -425,7 +461,7 @@ async function handleToolCall(
           return textResult(JSON.stringify(diff, null, 2), false, extra);
         }
         case 'close': {
-          const res = await client.call('session.close', {}, sid);
+          const res = await client.call('session.close', { all: Boolean(args.all) }, sid);
           return textResult(`Closed session(s): ${res.closed.join(', ')}`);
         }
         default:
@@ -445,6 +481,8 @@ async function handleToolCall(
           scopeRef: args.scopeRef,
           find: args.find,
           scrollToFind: args.scrollToFind,
+          scrollMaxSteps: args.scrollMaxSteps,
+          maxNodes: args.maxNodes,
           somPath: effectiveSomPath,
         },
         sid
@@ -483,12 +521,16 @@ async function handleToolCall(
             value: args.value,
             files: args.files,
             submit: args.submit,
+            deltaX: args.deltaX,
+            deltaY: args.deltaY,
             scrollToFind: args.scrollToFind,
+            scrollMaxSteps: args.scrollMaxSteps,
             waitForText: args.waitForText,
             waitForHidden: args.waitForHidden,
             waitForUrl: args.waitForUrl,
             waitForResponse: args.waitForResponse,
             timeoutMs: args.timeoutMs,
+            expectEffect: args.expectEffect,
             noRetry: args.noRetry,
             stepNote: args.stepNote,
           },
@@ -651,17 +693,38 @@ process.stdin.on('data', (chunk: Buffer) => {
   rawBuf = Buffer.concat([rawBuf, chunk]);
 
   while (rawBuf.length > 0) {
-    const headerStart = rawBuf.subarray(0, 20).toString('utf8');
-    if (headerStart.startsWith('Content-Length:')) {
-      useContentLengthFraming = true;
+    // Strip leading CR/LF/spaces cleanly between frames
+    let lead = 0;
+    while (lead < rawBuf.length && (rawBuf[lead] === 0x0d || rawBuf[lead] === 0x0a || rawBuf[lead] === 0x20 || rawBuf[lead] === 0x09)) {
+      lead++;
+    }
+    if (lead > 0) {
+      rawBuf = rawBuf.subarray(lead);
+      if (rawBuf.length === 0) break;
+    }
+
+    const firstByte = rawBuf[0];
+    // Header-framed LSP/MCP message (supports Content-Length first OR Content-Type before Content-Length!)
+    if (firstByte !== 0x7b && firstByte !== 0x5b) {
       const sepIdx = rawBuf.indexOf('\r\n\r\n');
-      if (sepIdx === -1) break;
+      if (sepIdx === -1) {
+        // Fallback: if a malformed non-JSON line contains \n without Content-Length header, skip it
+        const preview = rawBuf.subarray(0, Math.min(rawBuf.length, 64)).toString('utf8');
+        if (!/^(?:Content-Length|Content-Type):/i.test(preview)) {
+          const nlIdx = rawBuf.indexOf(0x0a);
+          if (nlIdx === -1) break;
+          rawBuf = rawBuf.subarray(nlIdx + 1);
+          continue;
+        }
+        break;
+      }
       const headerStr = rawBuf.subarray(0, sepIdx).toString('utf8');
       const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
       if (!match) {
         rawBuf = rawBuf.subarray(sepIdx + 4);
         continue;
       }
+      useContentLengthFraming = true;
       const len = Number(match[1]);
       const bodyStart = sepIdx + 4;
       if (rawBuf.length < bodyStart + len) break;

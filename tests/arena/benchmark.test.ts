@@ -16,6 +16,8 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     session = await BrowserSession.launch({
       sessionId: `arena-bench-${Date.now()}`,
       role: `arena-role-${Date.now()}`,
+      ephemeral: true,
+      baselineDir: path.join(tempDir, 'baselines'),
       url: arena.url,
       headless: true,
       viewport: { width: 1440, height: 900 },
@@ -642,4 +644,84 @@ describe('Browser-Pilot 8-Scenario Torture Arena & Latency Benchmark', () => {
     });
     expect(maskedAssert.passed).toBe(true);
   }, 15_000);
+
+  it('Scenario 22 (v0.8): Closed Shadow DOM + deep waitForText, 2-Level Nested Iframe, Dynamic File Chooser, Async Search Combobox, HTML5 DnD, Wrap Scroll & MCP Header Framing', async () => {
+    const snap = await session.observe({ full: true });
+
+    // 1. Closed Shadow DOM button piercing + deep waitForText inside closed shadow root!
+    const closedBtn = snap.nodes.find((n) => n.name === 'Closed Shadow Trigger')!;
+    expect(closedBtn).toBeDefined();
+    expect(closedBtn.occluded).toBe(false);
+    expect((await session.act({ op: 'click', ref: closedBtn.ref })).ok).toBe(true);
+    expect((await session.act({ op: 'wait', waitForText: 'CLOSED_SHADOW_OK', timeoutMs: 3000 })).ok).toBe(true);
+
+    // 2. 2-Level Nested Same-Origin Iframe button click (recursive frameElement offset alignment!)
+    const nestedBtn = snap.nodes.find((n) => n.name === 'Nested Frame Button')!;
+    expect(nestedBtn).toBeDefined();
+    expect((await session.act({ op: 'click', ref: nestedBtn.ref })).ok).toBe(true);
+    expect((await session.assert({ visibleText: 'NESTED_IFRAME_OK' })).passed).toBe(true);
+
+    // 3. Dynamic detached <input type="file"> upload intercepted via Page.setInterceptFileChooserDialog!
+    const chooserBtn = snap.nodes.find((n) => n.name === 'Dynamic File Chooser')!;
+    expect(chooserBtn).toBeDefined();
+    const dynFile = path.join(tempDir, 'dynamic-upload.txt');
+    fs.writeFileSync(dynFile, 'hello-dynamic-chooser');
+    const dynRes = await session.act({ op: 'upload', ref: chooserBtn.ref, files: [dynFile] });
+    expect(dynRes.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'DYNAMIC_CHOOSER:dynamic-upload.txt:21' })).passed).toBe(true);
+
+    // 4. Searchable Async Portal Combobox (auto-types filter query + waits for async filtered option + clicks!)
+    const asyncCombo = snap.nodes.find((n) => n.name === 'Async Country Search')!;
+    expect(asyncCombo).toBeDefined();
+    const comboRes = await session.act({ op: 'select', ref: asyncCombo.ref, value: 'Switzerland' });
+    expect(comboRes.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'COUNTRY:Switzerland' })).passed).toBe(true);
+
+    // 5. HTML5 Native Drag-and-Drop (draggable="true" with DataTransfer fallback!)
+    const dndSrc = snap.nodes.find((n) => n.name === 'Drag Ticket #42')!;
+    const dndDst = snap.nodes.find((n) => n.name === 'Done Column')!;
+    expect(dndSrc).toBeDefined();
+    expect(dndDst).toBeDefined();
+    const dndRes = await session.act({ op: 'drag', ref: dndSrc.ref, targetRef: dndDst.ref });
+    expect(dndRes.ok).toBe(true);
+    expect((await session.assert({ visibleText: 'HTML5_DND_OK:TICKET-42' })).passed).toBe(true);
+
+    // 6. Upward wrap-around scrollToFind inside pre-scrolled container!
+    const wrapBox = snap.nodes.find((n) => n.domId === 'wrap-scroll-box')!;
+    expect(wrapBox).toBeDefined();
+    const wrapScrollRes = await session.act({
+      op: 'scroll',
+      ref: wrapBox.ref,
+      scrollToFind: 'TOP_WRAP_ITEM',
+      scrollMaxSteps: 20,
+    });
+    expect(wrapScrollRes.ok).toBe(true);
+    expect((wrapScrollRes.evalResult as any)?.found).toBe(true);
+
+    // 7. MCP Content-Type before Content-Length framing resilience check
+    const customPipe =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\bp-mcp-frame-${Date.now()}`
+        : path.join(tempDir, 'bp-mcp-frame.sock');
+    const mcpProc = spawn(process.execPath, [path.resolve('dist/mcp.js')], {
+      env: { ...process.env, BP_DAEMON_PIPE: customPipe },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const framedReply = await new Promise<string>((resolve, reject) => {
+      let acc = '';
+      mcpProc.stdout.on('data', (chunk) => {
+        acc += chunk.toString('utf8');
+        if (acc.includes('"tools"')) resolve(acc);
+      });
+      mcpProc.once('error', reject);
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list', params: {} });
+      mcpProc.stdin.write(
+        `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`
+      );
+    });
+    mcpProc.kill();
+    expect(framedReply).toContain('Content-Length:');
+    expect(framedReply).toContain('"bp_act"');
+    expect(framedReply).toContain('"deltaY"');
+  }, 20_000);
 });

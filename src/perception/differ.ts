@@ -313,6 +313,7 @@ export function computeSnapshotDelta(
     }
 
     const diffs: string[] = [];
+    if (prev.role !== curr.role) diffs.push(`role: ${prev.role} -> ${curr.role}`);
     if (prev.name !== curr.name) diffs.push(`name: "${prev.name}" -> "${curr.name}"`);
     if ((prev.value ?? '') !== (curr.value ?? '')) {
       diffs.push(`val: "${prev.value ?? ''}" -> "${curr.value ?? ''}"`);
@@ -331,6 +332,20 @@ export function computeSnapshotDelta(
     }
     if (Boolean(prev.states.selected) !== Boolean(curr.states.selected)) {
       diffs.push(curr.states.selected ? 'selected' : 'unselected');
+    }
+    if (Boolean(prev.states.readonly) !== Boolean(curr.states.readonly)) {
+      diffs.push(curr.states.readonly ? 'readonly' : 'editable');
+    }
+    if (Boolean(prev.states.required) !== Boolean(curr.states.required)) {
+      diffs.push(curr.states.required ? 'required' : 'optional');
+    }
+    if (Boolean(prev.states.focused) !== Boolean(curr.states.focused)) {
+      diffs.push(curr.states.focused ? 'focused' : 'blurred');
+    }
+    const prevTrig = (prev.triggers ?? []).join(',');
+    const currTrig = (curr.triggers ?? []).join(',');
+    if (prevTrig !== currTrig) {
+      diffs.push(`triggers: [${currTrig || 'none'}]`);
     }
 
     if (diffs.length > 0) {

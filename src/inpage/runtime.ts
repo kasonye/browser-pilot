@@ -135,11 +135,18 @@ function isComposedDescendant(ancestor: Element, node: Node | null): boolean {
   return false;
 }
 
+function getShadowRoot(el: Element | null | undefined): ShadowRoot | null {
+  if (!el) return null;
+  return el.shadowRoot ?? window.__bpShadowMap?.get(el) ?? null;
+}
+
 function deepElementFromPoint(doc: Document, x: number, y: number): Element | null {
   let cur = doc.elementFromPoint(x, y);
   let depth = 0;
-  while (cur && cur.shadowRoot && typeof cur.shadowRoot.elementFromPoint === 'function' && depth < 16) {
-    const inner = cur.shadowRoot.elementFromPoint(x, y);
+  while (cur && depth < 16) {
+    const sr = getShadowRoot(cur);
+    if (!sr || typeof sr.elementFromPoint !== 'function') break;
+    const inner = sr.elementFromPoint(x, y);
     if (!inner || inner === cur) break;
     cur = inner;
     depth++;
@@ -151,8 +158,9 @@ function deepActiveElement(doc: Document): Element | null {
   let cur: Element | null = doc.activeElement;
   let depth = 0;
   while (cur && depth < 16) {
-    if (cur.shadowRoot?.activeElement) {
-      cur = cur.shadowRoot.activeElement;
+    const sr = getShadowRoot(cur);
+    if (sr?.activeElement) {
+      cur = sr.activeElement;
       depth++;
       continue;
     }
@@ -179,8 +187,9 @@ function deepQueryByBpId(bpId: number, root: Document | ShadowRoot = document): 
   const all = root.querySelectorAll('*');
   for (let i = 0; i < all.length; i++) {
     const el = all[i];
-    if (el.shadowRoot) {
-      const found = deepQueryByBpId(bpId, el.shadowRoot);
+    const sr = getShadowRoot(el);
+    if (sr) {
+      const found = deepQueryByBpId(bpId, sr);
       if (found) return found;
     }
     if (el.tagName === 'IFRAME') {
@@ -198,6 +207,52 @@ function deepQueryByBpId(bpId: number, root: Document | ShadowRoot = document): 
   return null;
 }
 
+function computeTopFrameOffset(ownerDoc: Document): { x: number; y: number } {
+  let ox = 0;
+  let oy = 0;
+  let curWin: Window | null = ownerDoc.defaultView;
+  let hops = 0;
+  while (curWin && curWin !== window && hops < 16) {
+    try {
+      const frameEl = curWin.frameElement as HTMLElement | null;
+      if (!frameEl) break;
+      const r = frameEl.getBoundingClientRect();
+      ox += r.left + (frameEl.clientLeft || 0);
+      oy += r.top + (frameEl.clientTop || 0);
+      curWin = frameEl.ownerDocument?.defaultView ?? curWin.parent;
+    } catch {
+      break;
+    }
+    hops++;
+  }
+  return { x: ox, y: oy };
+}
+
+function scrollEnclosingIframesIntoView(ownerDoc: Document): boolean {
+  let scrolled = false;
+  let curWin: Window | null = ownerDoc.defaultView;
+  let hops = 0;
+  while (curWin && curWin !== window && hops < 16) {
+    try {
+      const frameEl = curWin.frameElement as HTMLElement | null;
+      if (!frameEl) break;
+      const parentWin = frameEl.ownerDocument?.defaultView ?? curWin.parent;
+      const r = frameEl.getBoundingClientRect();
+      const pvh = parentWin?.innerHeight || 900;
+      const pvw = parentWin?.innerWidth || 1440;
+      if (r.top < 0 || r.bottom > pvh || r.left < 0 || r.right > pvw) {
+        frameEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+        scrolled = true;
+      }
+      curWin = parentWin;
+    } catch {
+      break;
+    }
+    hops++;
+  }
+  return scrolled;
+}
+
 const TRACKED_DOM_EVENTS = new Set([
   'click',
   'dblclick',
@@ -209,14 +264,23 @@ const TRACKED_DOM_EVENTS = new Set([
 
 declare global {
   interface Window {
-    __bpListenerMap?: WeakMap<EventTarget, Set<string>>;
+    __bpListenerMap?: WeakMap<EventTarget, Map<string, Set<unknown>> | Set<string>>;
+    __bpShadowMap?: WeakMap<Element, ShadowRoot>;
     __bpEventHooked?: boolean;
+    __bpShadowHooked?: boolean;
   }
 }
 
-function ensureNativeEventHook(): WeakMap<EventTarget, Set<string>> {
+function getTrackedEventTypes(el: EventTarget): Set<string> | undefined {
+  const entry = window.__bpListenerMap?.get(el);
+  if (!entry) return undefined;
+  if (entry instanceof Set) return entry;
+  return new Set(entry.keys());
+}
+
+function ensureNativeEventHook(): void {
   if (!window.__bpListenerMap) {
-    window.__bpListenerMap = new WeakMap<EventTarget, Set<string>>();
+    window.__bpListenerMap = new WeakMap();
   }
   if (!window.__bpEventHooked && typeof EventTarget !== 'undefined') {
     window.__bpEventHooked = true;
@@ -230,12 +294,21 @@ function ensureNativeEventHook(): WeakMap<EventTarget, Set<string>> {
       options?: boolean | AddEventListenerOptions
     ) {
       if (listener && TRACKED_DOM_EVENTS.has(type) && this instanceof Element) {
-        let set = map.get(this);
-        if (!set) {
-          set = new Set<string>();
-          map.set(this, set);
+        let entry = map.get(this);
+        if (!entry || entry instanceof Set) {
+          const upgraded = new Map<string, Set<unknown>>();
+          if (entry instanceof Set) {
+            for (const prevType of entry) upgraded.set(prevType, new Set([true]));
+          }
+          entry = upgraded;
+          map.set(this, entry);
         }
-        set.add(type);
+        let listeners = entry.get(type);
+        if (!listeners) {
+          listeners = new Set<unknown>();
+          entry.set(type, listeners);
+        }
+        listeners.add(listener);
       }
       return origAdd.call(this, type, listener, options);
     };
@@ -245,14 +318,40 @@ function ensureNativeEventHook(): WeakMap<EventTarget, Set<string>> {
       listener: any,
       options?: boolean | EventListenerOptions
     ) {
+      if (listener && TRACKED_DOM_EVENTS.has(type) && this instanceof Element) {
+        const entry = map.get(this);
+        if (entry instanceof Map) {
+          const listeners = entry.get(type);
+          if (listeners) {
+            listeners.delete(listener);
+            if (listeners.size === 0) entry.delete(type);
+          }
+        }
+      }
       return origRemove.call(this, type, listener, options);
     };
   }
-  return window.__bpListenerMap;
+}
+
+function ensureClosedShadowHook(): void {
+  if (!window.__bpShadowMap) {
+    window.__bpShadowMap = new WeakMap<Element, ShadowRoot>();
+  }
+  if (!window.__bpShadowHooked && typeof Element !== 'undefined' && typeof Element.prototype.attachShadow === 'function') {
+    window.__bpShadowHooked = true;
+    const shadowMap = window.__bpShadowMap;
+    const origAttachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init: ShadowRootInit): ShadowRoot {
+      const root = origAttachShadow.call(this, init);
+      shadowMap.set(this, root);
+      return root;
+    };
+  }
 }
 
 if (typeof window !== 'undefined') {
   ensureNativeEventHook();
+  ensureClosedShadowHook();
 }
 
 const NATIVE_INTERACTIVE_TAGS = new Set([
@@ -303,6 +402,7 @@ class BrowserPilotInPageRuntime {
   private nextId = 1;
   private readonly elToId = new WeakMap<Element, number>();
   private readonly idToEl = new Map<number, WeakRef<Element>>();
+  private deferAttrStamps: Array<[Element, number]> | null = null;
   public mutationSeq = 0;
   public lastMutationTs = performance.now();
   public clsScore = 0;
@@ -392,10 +492,14 @@ class BrowserPilotInPageRuntime {
     }
     this.idToEl.set(id, new WeakRef(el));
     if (el.getAttribute('data-bp-id') !== String(id)) {
-      try {
-        el.setAttribute('data-bp-id', String(id));
-      } catch {
-        // SVG or locked element fallback
+      if (this.deferAttrStamps !== null) {
+        this.deferAttrStamps.push([el, id]);
+      } else {
+        try {
+          el.setAttribute('data-bp-id', String(id));
+        } catch {
+          // SVG or locked element fallback
+        }
       }
     }
     return id;
@@ -577,7 +681,7 @@ class BrowserPilotInPageRuntime {
     }
 
     // Check native addEventListener WeakMap registry
-    const nativeListeners = window.__bpListenerMap?.get(el);
+    const nativeListeners = getTrackedEventTypes(el);
     if (nativeListeners) {
       if (nativeListeners.has('click')) {
         triggerSet.add('click');
@@ -1164,10 +1268,11 @@ class BrowserPilotInPageRuntime {
           nextParentBpId = bpId;
         }
 
-        // Pierce Open Shadow DOM
-        if (el.shadowRoot) {
-          for (let i = 0; i < el.shadowRoot.children.length; i++) {
-            walk(el.shadowRoot.children[i], depth + 1, nextParentBpId);
+        // Pierce Open AND Closed Shadow DOM (via attachShadow preload hook!)
+        const sr = getShadowRoot(el);
+        if (sr) {
+          for (let i = 0; i < sr.children.length; i++) {
+            walk(sr.children[i], depth + 1, nextParentBpId);
           }
         }
 
@@ -1213,8 +1318,28 @@ class BrowserPilotInPageRuntime {
       }
     };
 
-    visitRoot(document, document, { x: 0, y: 0 }, 0, undefined);
-    const uiAnomalies = this.detectUiAnomalies(nodes, vw, activeModalBpId);
+    // Batch all data-bp-id attribute writes AFTER layout reads to prevent Forced Synchronous Layout thrashing!
+    this.deferAttrStamps = [];
+    let uiAnomalies: RawUiAnomaly[] = [];
+    try {
+      visitRoot(document, document, { x: 0, y: 0 }, 0, undefined);
+      uiAnomalies = this.detectUiAnomalies(nodes, vw, activeModalBpId);
+    } finally {
+      const pending = this.deferAttrStamps;
+      this.deferAttrStamps = null;
+      if (pending) {
+        for (let i = 0; i < pending.length; i++) {
+          const [targetEl, id] = pending[i];
+          try {
+            if (targetEl.getAttribute('data-bp-id') !== String(id)) {
+              targetEl.setAttribute('data-bp-id', String(id));
+            }
+          } catch {
+            // SVG or locked element fallback
+          }
+        }
+      }
+    }
 
     return {
       url: location.href,
@@ -1261,25 +1386,45 @@ class BrowserPilotInPageRuntime {
       }
     }
 
-    // Check broken images
-    const imgs = document.images;
-    for (let i = 0; i < imgs.length && anomalies.length < 12; i++) {
-      const img = imgs[i];
-      const rawSrc = img.getAttribute('src');
-      if (!rawSrc || rawSrc.startsWith('data:')) continue;
-      if (img.complete && img.naturalWidth === 0) {
-        const st = getComputedStyle(img);
-        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
-        const r = img.getBoundingClientRect();
-        if (r.width >= 10 && r.height >= 10) {
-          anomalies.push({
-            kind: 'broken_image',
-            detail: `Broken <img> (naturalWidth=0) src="${rawSrc.slice(0, 80)}"`,
-            bpId: this.getOrAssignId(img),
-          });
+    // Check broken images across light DOM, Shadow DOMs, and same-origin iframes
+    const inspectImgsInRoot = (root: Document | ShadowRoot, ownerWin: Window) => {
+      const imgs = root.querySelectorAll('img');
+      for (let i = 0; i < imgs.length && anomalies.length < 12; i++) {
+        const img = imgs[i] as HTMLImageElement;
+        const rawSrc = img.getAttribute('src');
+        if (!rawSrc || rawSrc.startsWith('data:')) continue;
+        if (img.complete && img.naturalWidth === 0) {
+          const st = ownerWin.getComputedStyle(img);
+          if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+          const r = img.getBoundingClientRect();
+          if (r.width >= 10 && r.height >= 10) {
+            anomalies.push({
+              kind: 'broken_image',
+              detail: `Broken <img> (naturalWidth=0) src="${rawSrc.slice(0, 80)}"`,
+              bpId: this.getOrAssignId(img),
+            });
+          }
         }
       }
-    }
+      if (anomalies.length >= 12) return;
+      const all = root.querySelectorAll('*');
+      for (let i = 0; i < all.length && anomalies.length < 12; i++) {
+        const el = all[i];
+        const sr = getShadowRoot(el);
+        if (sr) inspectImgsInRoot(sr, ownerWin);
+        if (el.tagName === 'IFRAME') {
+          try {
+            const childDoc = (el as HTMLIFrameElement).contentDocument;
+            if (childDoc && childDoc.defaultView) {
+              inspectImgsInRoot(childDoc, childDoc.defaultView);
+            }
+          } catch {
+            // cross-origin iframe
+          }
+        }
+      }
+    };
+    inspectImgsInRoot(document, window);
 
     // Check unintended page-level horizontal scrollbar leak
     const docEl = document.documentElement;
@@ -1356,6 +1501,11 @@ class BrowserPilotInPageRuntime {
     const ownerDoc = el.ownerDocument || document;
     const ownerWin = ownerDoc.defaultView || window;
 
+    // Ensure enclosing iframe(s) are visible in top-level viewport before scrolling inside iframe
+    if (ownerDoc !== document && scrollEnclosingIframesIntoView(ownerDoc)) {
+      scrolled = true;
+    }
+
     // Scroll nearest scrollable containers explicitly (crossing Shadow DOM host boundaries too!)
     let parent = getComposedParent(el);
     while (parent && parent !== ownerDoc.body && parent !== ownerDoc.documentElement) {
@@ -1375,7 +1525,9 @@ class BrowserPilotInPageRuntime {
     const midRect = el.getBoundingClientRect();
     const vw = window.innerWidth || 1440;
     const vh = window.innerHeight || 900;
-    if (midRect.top < 8 || midRect.bottom > vh - 8 || midRect.left < 0 || midRect.right > vw) {
+    const localVw = ownerWin.innerWidth || vw;
+    const localVh = ownerWin.innerHeight || vh;
+    if (midRect.top < 8 || midRect.bottom > localVh - 8 || midRect.left < 0 || midRect.right > localVw) {
       el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
       scrolled = true;
     }
@@ -1385,21 +1537,7 @@ class BrowserPilotInPageRuntime {
       scrolled = true;
     }
 
-    let frameOffset = { x: 0, y: 0 };
-    if (ownerDoc !== document) {
-      const iframes = document.querySelectorAll('iframe');
-      for (const ifr of Array.from(iframes)) {
-        try {
-          if (ifr.contentDocument === ownerDoc) {
-            const ir = ifr.getBoundingClientRect();
-            frameOffset = { x: ir.left + ifr.clientLeft, y: ir.top + ifr.clientTop };
-            break;
-          }
-        } catch {
-          // ignore cross-origin
-        }
-      }
-    }
+    const frameOffset = ownerDoc !== document ? computeTopFrameOffset(ownerDoc) : { x: 0, y: 0 };
 
     const rect = {
       x: Math.round((afterRect.left + frameOffset.x) * 10) / 10,
@@ -1420,14 +1558,74 @@ class BrowserPilotInPageRuntime {
   }
 
   /**
+   * Deep visibility-aware text check piercing Open/Closed Shadow DOMs and Same-Origin Iframes
+   * (used by conditional waitForText / waitForHidden without missing Shadow DOM/iframe text).
+   */
+  public hasVisibleText(needle: string): boolean {
+    const q = needle.trim().toLowerCase();
+    if (!q) return false;
+
+    const visit = (root: Document | ShadowRoot | Element, ownerWin: Window): boolean => {
+      const start = root instanceof Document ? root.body ?? root.documentElement : root;
+      if (!start) return false;
+
+      const checkEl = (el: Element): boolean => {
+        if (el.id === SOM_ROOT_ID || el.id === HUD_ROOT_ID) return false;
+        const st = ownerWin.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+
+        let direct = '';
+        for (let i = 0; i < el.childNodes.length; i++) {
+          if (el.childNodes[i].nodeType === 3) direct += el.childNodes[i].nodeValue ?? '';
+        }
+        if (direct && direct.replace(/\s+/g, ' ').toLowerCase().includes(q)) {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 || r.height > 0) return true;
+        }
+        if ((isInputEl(el) || isTextAreaEl(el)) && el.type !== 'password' && el.value.toLowerCase().includes(q)) {
+          return true;
+        }
+
+        const sr = getShadowRoot(el);
+        if (sr && visit(sr, ownerWin)) return true;
+
+        if (el.tagName === 'IFRAME') {
+          try {
+            const childDoc = (el as HTMLIFrameElement).contentDocument;
+            if (childDoc && childDoc.defaultView && visit(childDoc, childDoc.defaultView)) return true;
+          } catch {
+            // cross-origin iframe
+          }
+        }
+
+        for (let i = 0; i < el.children.length; i++) {
+          if (checkEl(el.children[i])) return true;
+        }
+        return false;
+      };
+
+      if (start instanceof Element) {
+        return checkEl(start);
+      }
+      for (let i = 0; i < start.children.length; i++) {
+        if (checkEl(start.children[i])) return true;
+      }
+      return false;
+    };
+
+    return visit(document, window);
+  }
+
+  /**
    * Virtual-List / Long-Page Semantic Scroll-To-Find:
    * Steps through a scrollable container (or document) in 1 single RPC until matching text
-   * mounts into the DOM (ideal for TanStack Virtual / AG Grid / infinite lists).
+   * mounts into the DOM. Pierces Open/Closed Shadow DOMs & same-origin iframes, wraps around
+   * from top if list was already scrolled past target, and also sweeps horizontal virtual columns.
    */
   public async scrollToFind(
     query: string,
     containerBpId?: number,
-    maxSteps = 25
+    maxSteps = 60
   ): Promise<{
     found: boolean;
     stepsScrolled: number;
@@ -1439,67 +1637,107 @@ class BrowserPilotInPageRuntime {
     if (!needle) {
       return { found: false, stepsScrolled: 0, scrolledToEnd: false };
     }
+    const clampedMax = Math.max(1, Math.min(250, Number(maxSteps) || 60));
 
     let container: Element | null = containerBpId ? this.getElementById(containerBpId) : null;
     if (!container) {
-      // Pick the tallest scrollable sub-container if any exists, otherwise scrollingElement
       let best: Element | null = null;
       let bestRange = 0;
-      const all = document.querySelectorAll('*');
-      for (let i = 0; i < all.length; i++) {
-        const cand = all[i];
-        if (cand === document.body || cand === document.documentElement) continue;
-        const range = cand.scrollHeight - cand.clientHeight;
-        if (range > 40) {
-          const oy = getComputedStyle(cand).overflowY;
-          if (/(auto|scroll|overlay)/.test(oy) && range > bestRange) {
-            bestRange = range;
-            best = cand;
+      const collectScrollables = (root: Document | ShadowRoot, ownerWin: Window) => {
+        const all = root.querySelectorAll('*');
+        for (let i = 0; i < all.length; i++) {
+          const cand = all[i];
+          if (cand === document.body || cand === document.documentElement) continue;
+          const rangeY = cand.scrollHeight - cand.clientHeight;
+          const rangeX = cand.scrollWidth - cand.clientWidth;
+          const range = Math.max(rangeY, rangeX);
+          if (range > 40) {
+            const st = ownerWin.getComputedStyle(cand);
+            if (
+              (rangeY > 40 && /(auto|scroll|overlay)/.test(st.overflowY)) ||
+              (rangeX > 40 && /(auto|scroll|overlay)/.test(st.overflowX))
+            ) {
+              if (range > bestRange) {
+                bestRange = range;
+                best = cand;
+              }
+            }
           }
+          const sr = getShadowRoot(cand);
+          if (sr) collectScrollables(sr, ownerWin);
         }
-      }
+      };
+      collectScrollables(document, window);
       container = best ?? document.scrollingElement ?? document.documentElement;
     }
 
     const waitTwoFrames = () =>
       new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
 
-    const searchIn = (root: Element): { bpId: number; text: string } | null => {
+    const searchIn = (root: Element | ShadowRoot | Document, ownerWin: Window): { bpId: number; text: string } | null => {
       const scanRoot = root === document.documentElement ? document.body ?? root : root;
-      const walker = document.createTreeWalker(scanRoot, NodeFilter.SHOW_ELEMENT);
-      let node: Node | null = walker.currentNode;
-      while (node) {
-        if (node instanceof Element && node.id !== SOM_ROOT_ID && node.id !== HUD_ROOT_ID) {
-          const st = getComputedStyle(node);
-          if (st.display !== 'none' && st.visibility !== 'hidden') {
-            let direct = '';
-            for (let i = 0; i < node.childNodes.length; i++) {
-              if (node.childNodes[i].nodeType === 3) direct += node.childNodes[i].nodeValue ?? '';
-            }
-            const label = (
-              node.getAttribute('aria-label') ||
-              node.getAttribute('title') ||
-              direct ||
-              (isInputEl(node) ? node.value : '')
-            )
-              .replace(/\s+/g, ' ')
-              .trim();
-            if (label && label.toLowerCase().includes(needle)) {
-              const r = node.getBoundingClientRect();
-              if (r.width > 0 && r.height > 0) {
-                const bpId = this.getOrAssignId(node);
-                node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
-                return { bpId, text: label.slice(0, 120) };
-              }
-            }
+      const checkNode = (node: Element): { bpId: number; text: string } | null => {
+        if (node.id === SOM_ROOT_ID || node.id === HUD_ROOT_ID) return null;
+        const st = ownerWin.getComputedStyle(node);
+        if (st.display === 'none' || st.visibility === 'hidden') return null;
+
+        let direct = '';
+        for (let i = 0; i < node.childNodes.length; i++) {
+          if (node.childNodes[i].nodeType === 3) direct += node.childNodes[i].nodeValue ?? '';
+        }
+        const label = (
+          node.getAttribute('aria-label') ||
+          node.getAttribute('title') ||
+          direct ||
+          (isInputEl(node) ? node.value : '')
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (label && label.toLowerCase().includes(needle)) {
+          const r = node.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            const bpId = this.getOrAssignId(node);
+            node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior });
+            return { bpId, text: label.slice(0, 120) };
           }
         }
-        node = walker.nextNode();
+
+        const sr = getShadowRoot(node);
+        if (sr) {
+          const inner = searchIn(sr, ownerWin);
+          if (inner) return inner;
+        }
+        if (node.tagName === 'IFRAME') {
+          try {
+            const childDoc = (node as HTMLIFrameElement).contentDocument;
+            if (childDoc && childDoc.defaultView) {
+              const inner = searchIn(childDoc, childDoc.defaultView);
+              if (inner) return inner;
+            }
+          } catch {
+            // cross-origin
+          }
+        }
+
+        for (let i = 0; i < node.children.length; i++) {
+          const found = checkNode(node.children[i]);
+          if (found) return found;
+        }
+        return null;
+      };
+
+      if (scanRoot instanceof Element) {
+        return checkNode(scanRoot);
+      }
+      for (let i = 0; i < scanRoot.children.length; i++) {
+        const found = checkNode(scanRoot.children[i]);
+        if (found) return found;
       }
       return null;
     };
 
-    const initialHit = searchIn(container);
+    const ownerWin = getOwnerWin(container);
+    const initialHit = searchIn(container, ownerWin);
     if (initialHit) {
       return {
         found: true,
@@ -1510,29 +1748,83 @@ class BrowserPilotInPageRuntime {
       };
     }
 
+    const startScrollTop = container.scrollTop;
+    const startScrollLeft = container.scrollLeft;
     let steps = 0;
     let scrolledToEnd = false;
-    for (let s = 0; s < maxSteps; s++) {
+    const stepY = Math.max(120, Math.round((container.clientHeight || window.innerHeight || 600) * 0.78));
+
+    // Phase 1: Vertical sweep downward
+    for (; steps < clampedMax; ) {
       const prevTop = container.scrollTop;
-      const stepPx = Math.max(120, Math.round((container.clientHeight || window.innerHeight || 600) * 0.78));
-      container.scrollTop = prevTop + stepPx;
+      container.scrollTop = prevTop + stepY;
       container.dispatchEvent(new Event('scroll', { bubbles: false }));
       steps++;
       await waitTwoFrames();
 
-      const hit = searchIn(container);
+      const hit = searchIn(container, ownerWin);
       if (hit) {
-        return {
-          found: true,
-          stepsScrolled: steps,
-          scrolledToEnd: false,
-          matchedBpId: hit.bpId,
-          matchedText: hit.text,
-        };
+        return { found: true, stepsScrolled: steps, scrolledToEnd: false, matchedBpId: hit.bpId, matchedText: hit.text };
       }
       if (Math.abs(container.scrollTop - prevTop) < 2) {
         scrolledToEnd = true;
         break;
+      }
+    }
+
+    // Phase 2: Wrap-around from top if list started scrolled down (catches targets ABOVE initial scroll position!)
+    if (startScrollTop > 10 && steps < clampedMax) {
+      container.scrollTop = 0;
+      container.dispatchEvent(new Event('scroll', { bubbles: false }));
+      steps++;
+      await waitTwoFrames();
+      const topHit = searchIn(container, ownerWin);
+      if (topHit) {
+        return { found: true, stepsScrolled: steps, scrolledToEnd: false, matchedBpId: topHit.bpId, matchedText: topHit.text };
+      }
+      while (steps < clampedMax && container.scrollTop < startScrollTop - 8) {
+        const prevTop = container.scrollTop;
+        container.scrollTop = Math.min(startScrollTop, prevTop + stepY);
+        container.dispatchEvent(new Event('scroll', { bubbles: false }));
+        steps++;
+        await waitTwoFrames();
+        const hit = searchIn(container, ownerWin);
+        if (hit) {
+          return { found: true, stepsScrolled: steps, scrolledToEnd: false, matchedBpId: hit.bpId, matchedText: hit.text };
+        }
+        if (Math.abs(container.scrollTop - prevTop) < 2) break;
+      }
+    }
+
+    // Phase 3: Horizontal sweep for wide virtualized grids (AG Grid / DataTables with virtual columns)
+    if (container.scrollWidth > container.clientWidth + 20 && steps < clampedMax) {
+      container.scrollTop = startScrollTop;
+      const stepX = Math.max(120, Math.round((container.clientWidth || window.innerWidth || 800) * 0.75));
+      let sweptEnd = false;
+      while (steps < clampedMax) {
+        const prevLeft = container.scrollLeft;
+        container.scrollLeft = prevLeft + stepX;
+        container.dispatchEvent(new Event('scroll', { bubbles: false }));
+        steps++;
+        await waitTwoFrames();
+        const hit = searchIn(container, ownerWin);
+        if (hit) {
+          return { found: true, stepsScrolled: steps, scrolledToEnd: false, matchedBpId: hit.bpId, matchedText: hit.text };
+        }
+        if (Math.abs(container.scrollLeft - prevLeft) < 2) {
+          sweptEnd = true;
+          break;
+        }
+      }
+      if (sweptEnd && startScrollLeft > 10 && steps < clampedMax) {
+        container.scrollLeft = 0;
+        container.dispatchEvent(new Event('scroll', { bubbles: false }));
+        steps++;
+        await waitTwoFrames();
+        const hit = searchIn(container, ownerWin);
+        if (hit) {
+          return { found: true, stepsScrolled: steps, scrolledToEnd: false, matchedBpId: hit.bpId, matchedText: hit.text };
+        }
       }
     }
 
@@ -1915,8 +2207,119 @@ class BrowserPilotInPageRuntime {
   }
 
   /**
+   * Synthesizes full HTML5 DragEvent sequence (dragstart -> dragenter -> dragover -> drop -> dragend)
+   * with a shared DataTransfer object — fallback when physical mouse drag doesn't trigger OS DnD
+   * (e.g. headless Chromium or Firefox WebDriver BiDi).
+   */
+  public dispatchHtml5DragDrop(srcBpId: number, dstBpId: number): { ok: boolean; reason?: string } {
+    const src = this.getElementById(srcBpId);
+    const dst = this.getElementById(dstBpId);
+    if (!src || !dst) return { ok: false, reason: 'Source or destination element detached' };
+
+    const dt = new DataTransfer();
+    const srcRect = src.getBoundingClientRect();
+    const dstRect = dst.getBoundingClientRect();
+
+    src.dispatchEvent(
+      new DragEvent('dragstart', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+        clientX: srcRect.left + srcRect.width / 2,
+        clientY: srcRect.top + srcRect.height / 2,
+      })
+    );
+    dst.dispatchEvent(
+      new DragEvent('dragenter', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+        clientX: dstRect.left + dstRect.width / 2,
+        clientY: dstRect.top + dstRect.height / 2,
+      })
+    );
+    dst.dispatchEvent(
+      new DragEvent('dragover', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+        clientX: dstRect.left + dstRect.width / 2,
+        clientY: dstRect.top + dstRect.height / 2,
+      })
+    );
+    dst.dispatchEvent(
+      new DragEvent('drop', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+        clientX: dstRect.left + dstRect.width / 2,
+        clientY: dstRect.top + dstRect.height / 2,
+      })
+    );
+    src.dispatchEvent(
+      new DragEvent('dragend', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+        clientX: dstRect.left + dstRect.width / 2,
+        clientY: dstRect.top + dstRect.height / 2,
+      })
+    );
+    return { ok: true };
+  }
+
+  /**
+   * Detects if an open searchable/async combobox exposes a visible text search <input>
+   * (e.g. AntD Select showSearch, MUI Autocomplete, Radix Command/Combobox) so `select`
+   * can type a filter query before locating the option!
+   */
+  public findPortalSearchInput(triggerBpId?: number): { found: boolean; inputBpId?: number } {
+    const triggerEl = triggerBpId ? this.getElementById(triggerBpId) : null;
+    const isUsableInput = (cand: Element | null): cand is HTMLInputElement => {
+      if (!cand || !isInputEl(cand)) return false;
+      const t = (cand.type || 'text').toLowerCase();
+      if (t !== 'text' && t !== 'search' && t !== '') return false;
+      if (cand.disabled || cand.readOnly) return false;
+      const st = getOwnerWin(cand).getComputedStyle(cand);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = cand.getBoundingClientRect();
+      return r.width >= 4 && r.height >= 4;
+    };
+
+    if (isUsableInput(triggerEl)) {
+      return { found: true, inputBpId: this.getOrAssignId(triggerEl) };
+    }
+    if (triggerEl) {
+      const nested = triggerEl.querySelector('input[type="search"], input[type="text"], input:not([type])');
+      if (isUsableInput(nested)) {
+        return { found: true, inputBpId: this.getOrAssignId(nested) };
+      }
+      const controlledId = triggerEl.getAttribute('aria-controls') || triggerEl.getAttribute('aria-owns');
+      if (controlledId) {
+        const popup = triggerEl.ownerDocument?.getElementById(controlledId);
+        const popInput = popup?.querySelector('input[type="search"], input[type="text"], input:not([type])') ?? null;
+        if (isUsableInput(popInput)) {
+          return { found: true, inputBpId: this.getOrAssignId(popInput) };
+        }
+      }
+    }
+
+    const active = deepActiveElement(document);
+    if (isUsableInput(active)) {
+      return { found: true, inputBpId: this.getOrAssignId(active) };
+    }
+
+    return { found: false };
+  }
+
+  /**
    * Locates a matching option inside an open floating Portal / Listbox / Menu
-   * (AntD Select, MUI Autocomplete, Radix, HeadlessUI, Bootstrap Dropdown, etc.).
+   * (AntD Select, MUI Autocomplete, Radix, HeadlessUI, Bootstrap Dropdown, Web Components Shadow DOM).
    */
   public findPortalOption(
     optionText: string,
@@ -1937,13 +2340,60 @@ class BrowserPilotInPageRuntime {
       '[data-radix-popper-content-wrapper] [data-value]',
     ].join(', ');
 
-    const rawCandidates = Array.from(document.querySelectorAll(selector)).filter((el) => {
+    const isVisibleOption = (el: Element): boolean => {
       if (el === triggerEl) return false;
-      const st = getComputedStyle(el);
+      const st = getOwnerWin(el).getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
       const r = el.getBoundingClientRect();
       return r.width > 2 && r.height > 2;
-    });
+    };
+
+    const rawCandidates: Element[] = [];
+    const seen = new Set<Element>();
+    const pushCandidate = (el: Element) => {
+      if (!seen.has(el) && isVisibleOption(el)) {
+        seen.add(el);
+        rawCandidates.push(el);
+      }
+    };
+
+    // Priority 1: Options inside explicit aria-controls / aria-owns popup container
+    if (triggerEl) {
+      const ctrlIds = (triggerEl.getAttribute('aria-controls') || triggerEl.getAttribute('aria-owns') || '')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const rootNode = triggerEl.getRootNode?.() as Document | ShadowRoot | undefined;
+      for (const cid of ctrlIds) {
+        const container =
+          (rootNode && typeof (rootNode as Document).getElementById === 'function'
+            ? (rootNode as Document).getElementById(cid)
+            : null) ?? triggerEl.ownerDocument?.getElementById(cid);
+        if (container) {
+          container.querySelectorAll(selector).forEach(pushCandidate);
+        }
+      }
+    }
+
+    // Priority 2: Deep recursive collection piercing Open/Closed Shadow DOMs & same-origin iframes
+    const collectFromRoot = (root: Document | ShadowRoot) => {
+      root.querySelectorAll(selector).forEach(pushCandidate);
+      const all = root.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        const sr = getShadowRoot(el);
+        if (sr) collectFromRoot(sr);
+        if (el.tagName === 'IFRAME') {
+          try {
+            const childDoc = (el as HTMLIFrameElement).contentDocument;
+            if (childDoc) collectFromRoot(childDoc);
+          } catch {
+            // cross-origin iframe
+          }
+        }
+      }
+    };
+    collectFromRoot(document);
 
     if (rawCandidates.length === 0) {
       return { found: false, reason: 'No visible dropdown portal options mounted in DOM' };
@@ -2069,22 +2519,8 @@ class BrowserPilotInPageRuntime {
       if (nested) el = nested;
     }
     const r = el.getBoundingClientRect();
-    let frameOffset = { x: 0, y: 0 };
     const ownerDoc = el.ownerDocument || document;
-    if (ownerDoc !== document) {
-      const iframes = document.querySelectorAll('iframe');
-      for (const ifr of Array.from(iframes)) {
-        try {
-          if (ifr.contentDocument === ownerDoc) {
-            const ir = ifr.getBoundingClientRect();
-            frameOffset = { x: ir.left + ifr.clientLeft, y: ir.top + ifr.clientTop };
-            break;
-          }
-        } catch {
-          // cross-origin
-        }
-      }
-    }
+    const frameOffset = ownerDoc !== document ? computeTopFrameOffset(ownerDoc) : { x: 0, y: 0 };
     const rect = {
       x: Math.round((r.left + frameOffset.x) * 10) / 10,
       y: Math.round((r.top + frameOffset.y) * 10) / 10,
@@ -2376,130 +2812,6 @@ class BrowserPilotInPageRuntime {
 
   public clearSomOverlay(): void {
     document.getElementById(SOM_ROOT_ID)?.remove();
-  }
-
-  /**
-   * Hardware-Accelerated In-Browser Pixel Visual Regression Diff:
-   * Uses the browser's own C++ image decoder & <canvas> to compare baseline vs current screenshot
-   * in < 10ms with ZERO external Node dependencies (no sharp/canvas/pixelmatch needed!).
-   */
-  public async computeVisualDiff(
-    baselineB64: string,
-    currentB64: string
-  ): Promise<{
-    width: number;
-    height: number;
-    diffPixels: number;
-    totalPixels: number;
-    diffPercent: number;
-    boundingBox?: { x: number; y: number; width: number; height: number };
-    diffPngBase64: string;
-  }> {
-    const loadImg = (b64: string): Promise<HTMLImageElement> =>
-      new Promise((resolve, reject) => {
-        const img = new Image();
-        const mime = b64.startsWith('iVBOR') ? 'image/png' : 'image/webp';
-        img.onload = () => resolve(img);
-        img.onerror = () => reject(new Error('Failed to decode screenshot image in browser'));
-        img.src = `data:${mime};base64,${b64}`;
-      });
-
-    const [imgA, imgB] = await Promise.all([loadImg(baselineB64), loadImg(currentB64)]);
-    const w = Math.max(1, Math.min(imgA.naturalWidth, imgB.naturalWidth));
-    const h = Math.max(1, Math.min(imgA.naturalHeight, imgB.naturalHeight));
-
-    const canvasA = document.createElement('canvas');
-    canvasA.width = w;
-    canvasA.height = h;
-    const ctxA = canvasA.getContext('2d', { willReadFrequently: true })!;
-    ctxA.drawImage(imgA, 0, 0);
-    const dataA = ctxA.getImageData(0, 0, w, h).data;
-
-    const canvasB = document.createElement('canvas');
-    canvasB.width = w;
-    canvasB.height = h;
-    const ctxB = canvasB.getContext('2d', { willReadFrequently: true })!;
-    ctxB.drawImage(imgB, 0, 0);
-    const outImgData = ctxB.getImageData(0, 0, w, h);
-    const dataB = outImgData.data;
-
-    let diffPixels = 0;
-    let minX = w;
-    let minY = h;
-    let maxX = -1;
-    let maxY = -1;
-
-    for (let y = 0; y < h; y++) {
-      const rowOffset = y * w * 4;
-      for (let x = 0; x < w; x++) {
-        const idx = rowOffset + x * 4;
-        const delta =
-          Math.abs(dataA[idx] - dataB[idx]) +
-          Math.abs(dataA[idx + 1] - dataB[idx + 1]) +
-          Math.abs(dataA[idx + 2] - dataB[idx + 2]);
-
-        if (delta > 36) {
-          diffPixels++;
-          if (x < minX) minX = x;
-          if (y < minY) minY = y;
-          if (x > maxX) maxX = x;
-          if (y > maxY) maxY = y;
-          // Highlight changed pixel in vivid crimson red (#ff1e56)
-          dataB[idx] = 255;
-          dataB[idx + 1] = 30;
-          dataB[idx + 2] = 86;
-          dataB[idx + 3] = 255;
-        } else {
-          // Dim unchanged background slightly so red diff regions pop out visually
-          dataB[idx] = Math.round(dataB[idx] * 0.45 + 245 * 0.55);
-          dataB[idx + 1] = Math.round(dataB[idx + 1] * 0.45 + 247 * 0.55);
-          dataB[idx + 2] = Math.round(dataB[idx + 2] * 0.45 + 250 * 0.55);
-        }
-      }
-    }
-
-    // Account for dimension mismatch if viewport resized between baseline and current
-    const maxTotalPixels = Math.max(
-      imgA.naturalWidth * imgA.naturalHeight,
-      imgB.naturalWidth * imgB.naturalHeight,
-      1
-    );
-    const sizeMismatchPixels = Math.max(0, maxTotalPixels - w * h);
-    const totalDiffPixels = diffPixels + sizeMismatchPixels;
-
-    ctxB.putImageData(outImgData, 0, 0);
-
-    let boundingBox: { x: number; y: number; width: number; height: number } | undefined;
-    if (maxX >= minX && maxY >= minY) {
-      boundingBox = {
-        x: minX,
-        y: minY,
-        width: maxX - minX + 1,
-        height: maxY - minY + 1,
-      };
-      ctxB.strokeStyle = '#dc2626';
-      ctxB.lineWidth = 2;
-      ctxB.strokeRect(
-        Math.max(0, boundingBox.x - 3),
-        Math.max(0, boundingBox.y - 3),
-        boundingBox.width + 6,
-        boundingBox.height + 6
-      );
-    }
-
-    const dataUrl = canvasB.toDataURL('image/png');
-    const diffPngBase64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-    const diffPercent = Math.round((totalDiffPixels / maxTotalPixels) * 10000) / 100;
-
-    return {
-      width: w,
-      height: h,
-      diffPixels: totalDiffPixels,
-      totalPixels: maxTotalPixels,
-      diffPercent,
-      boundingBox,
-      diffPngBase64,
-    };
   }
 }
 

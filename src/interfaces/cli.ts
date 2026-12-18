@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
+import { getBrowserPilotHome } from '../cdp/launcher.js';
 import { DaemonClient } from '../daemon/client.js';
 import { BpError } from '../protocol/errors.js';
 import type {
@@ -23,6 +25,7 @@ interface ParsedArgs {
 
 const BOOLEAN_FLAGS = new Set([
   'headless',
+  'ephemeral',
   'full',
   'f',
   'no-fold',
@@ -45,6 +48,11 @@ const BOOLEAN_FLAGS = new Set([
   'offline',
   'online',
   'all',
+  'profiles',
+  'baselines',
+  'downloads',
+  'tests-only',
+  'dry-run',
   'json',
   'global',
   'g',
@@ -117,13 +125,13 @@ function printHelp(): void {
   console.log(`Browser-Pilot (bp) — Dual-Engine (CDP + Firefox BiDi) Interactive Browser QA Engine
 
 Usage:
-  bp open [url] [-s <session>] [--role <name>] [--headless] [--strict-https] [--pace human|fast|slow] [--channel chrome|msedge|chromium|firefox]
+  bp open [url] [-s <session>] [--role <name>] [--ephemeral] [--viewport <WxH>] [--executable <path>] [--headless] [--strict-https] [--pace human|fast|slow] [--channel chrome|msedge|chromium|firefox]
   bp attach [--chrome | --ext | --firefox | --cdp <wsOrHttpUrl>] [--pace human|fast|slow] [--filter <urlSubstr>] [-s <session>]
   bp emulate [--device mobile|tablet|desktop] [--color dark|light] [--offline | --online] [--timezone <tz>] [--locale <loc>] [--pace human|fast|slow]
   bp dialog [--accept | --dismiss] [--prompt <text>] [--once] [--clear] [-s <session>]
   bp baseline <save|diff> <name> [--mask <e1,e2>] [--out <diff.png>] [-s <session>]
-  bp obs [--full] [--no-fold] [--scope <ref>] [--find <text>] [--scroll-find <text>] [--som <file.webp>] [-s <session>]
-  bp act <op> [ref] [value] [--x <n> --y <n>] [--scroll-find <text>] [--wait-text <t>] [--wait-hidden <t>] [--wait-url <u>] [--wait-response <p>] [--timeout <ms>] [--no-retry] [--submit] [--shot] [--note <stepDesc>] [-s <session>]
+  bp obs [--full] [--no-fold] [--scope <ref>] [--find <text>] [--scroll-find <text>] [--max-steps <N>] [--max-nodes <N>] [--som <file.webp>] [-s <session>]
+  bp act <op> [ref] [value] [--x <n> --y <n>] [--dx <n> --dy <n>] [--scroll-find <text>] [--max-steps <N>] [--wait-text <t>] [--wait-hidden <t>] [--wait-url <u>] [--wait-response <p>] [--timeout <ms>] [--no-retry] [--submit] [--shot] [--note <stepDesc>] [-s <session>]
   bp batch '<jsonStepsArray>' | --file <steps.json> [-s <session>]
   bp assert [--visible <t>] [--hidden <t>] [--ref <eN>] [--val <v>] [--state <st>] [--downloaded <pat>] [--visual-match <name>] [--mask <e1,e2>] [--max-diff <pct>] [--max-api-ms <ms>] [--max-cls <n>] [--no-errors] [--clean-ui]
   bp mock <urlPattern> [--method <M>] [--status <code|503>] [--body <str>] [--delay <ms>] [--abort] [--once | --times <N>]
@@ -135,7 +143,7 @@ Usage:
   bp state-save [file.json] | bp state-load <file.json> [-s <session>]
   bp handoff [--message <prompt>]
   bp report [--out <report.html>] [--export-spec <flow.spec.ts>] [-s <session>]
-  bp sessions | bp close [-s <session>] [--all] | bp daemon-stop
+  bp sessions | bp close [-s <session>] [--all] | bp cleanup [--tests-only | --all] [--profiles] [--baselines] [--downloads] [--dry-run] | bp daemon-stop
   bp install-skills [--global] [--project <dir>] [--agent copilot|claude|cursor|codex|opencode|antigravity|all] [--with-rules] [--with-mcp]
 
 Global Options:
@@ -163,7 +171,10 @@ function buildActionFromCli(pos: string[], flags: ParsedArgs['flags']): ActionCo
     y: numFlag('y'),
     targetX: numFlag('target-x'),
     targetY: numFlag('target-y'),
+    deltaX: numFlag('dx', 'delta-x'),
+    deltaY: numFlag('dy', 'delta-y'),
     scrollToFind: strFlag(flags, 'scroll-find'),
+    scrollMaxSteps: numFlag('max-steps'),
     waitForText: strFlag(flags, 'wait-text'),
     waitForHidden: strFlag(flags, 'wait-hidden'),
     waitForUrl: strFlag(flags, 'wait-url'),
@@ -216,14 +227,14 @@ function buildActionFromCli(pos: string[], flags: ParsedArgs['flags']): ActionCo
         ...base,
         op,
         ref: arg2,
-        deltaY: dir === 'up' ? -450 : Number.isFinite(Number(dir)) ? Number(dir) : 450,
+        deltaY: base.deltaY ?? (dir === 'up' ? -450 : Number.isFinite(Number(dir)) ? Number(dir) : 450),
       } as ActionCommand;
     }
     const dir = arg2 ?? 'down';
     return {
       ...base,
       op,
-      deltaY: dir === 'up' ? -450 : Number.isFinite(Number(dir)) ? Number(dir) : 450,
+      deltaY: base.deltaY ?? (dir === 'up' ? -450 : Number.isFinite(Number(dir)) ? Number(dir) : 450),
     } as ActionCommand;
   }
 
@@ -266,6 +277,65 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'cleanup') {
+    const bpHome = getBrowserPilotHome();
+    const dryRun = boolFlag(flags, 'dry-run');
+    const cleanAll = boolFlag(flags, 'all') && !boolFlag(flags, 'tests-only');
+    const explicitCats = boolFlag(flags, 'profiles') || boolFlag(flags, 'baselines') || boolFlag(flags, 'downloads');
+    const targetDirs: Array<'profiles' | 'baselines' | 'downloads'> = [];
+    if (!explicitCats || boolFlag(flags, 'profiles')) targetDirs.push('profiles');
+    if (!explicitCats || boolFlag(flags, 'baselines')) targetDirs.push('baselines');
+    if (!explicitCats || boolFlag(flags, 'downloads')) targetDirs.push('downloads');
+
+    const testLeftoverRegex = /^(?:arena-|firefox-fx-|fx-(?:base|role|arena)-)/i;
+    const removed: string[] = [];
+    let freedBytes = 0;
+
+    const calcSize = (targetPath: string): number => {
+      try {
+        const st = fs.lstatSync(targetPath);
+        if (!st.isDirectory()) return st.size;
+        let total = 0;
+        for (const entry of fs.readdirSync(targetPath)) {
+          total += calcSize(path.join(targetPath, entry));
+        }
+        return total;
+      } catch {
+        return 0;
+      }
+    };
+
+    for (const sub of targetDirs) {
+      const dir = path.join(bpHome, sub);
+      if (!fs.existsSync(dir)) continue;
+      for (const name of fs.readdirSync(dir)) {
+        if (!cleanAll && !testLeftoverRegex.test(name)) continue;
+        const fullPath = path.join(dir, name);
+        const bytes = calcSize(fullPath);
+        if (!dryRun) {
+          try {
+            fs.rmSync(fullPath, { recursive: true, force: true });
+          } catch {
+            continue;
+          }
+        }
+        removed.push(path.join(sub, name));
+        freedBytes += bytes;
+      }
+    }
+
+    const freedMb = Math.round((freedBytes / (1024 * 1024)) * 10) / 10;
+    const summary = { home: bpHome, dryRun, mode: cleanAll ? 'all' : 'tests-only', removedCount: removed.length, freedMb, removed };
+    if (jsonOut) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(
+        `[Cleanup${dryRun ? ' (dry-run)' : ''}] ${removed.length} item(s) (${freedMb} MB) in ${bpHome} [mode=${summary.mode}]`
+      );
+    }
+    return;
+  }
+
   if (cmd === 'handoff') {
     const promptMsg =
       strFlag(flags, 'message', 'm') ??
@@ -298,16 +368,25 @@ async function main(): Promise<void> {
   switch (cmd) {
     case 'open': {
       const url = positionals[1] ?? strFlag(flags, 'url');
+      const vpRaw = strFlag(flags, 'viewport');
+      let viewport: { width: number; height: number } | undefined;
+      if (vpRaw) {
+        const m = /^(\d+)[xX,](\d+)$/.exec(vpRaw.trim());
+        if (m) viewport = { width: Number(m[1]), height: Number(m[2]) };
+      }
       const res = await client.call(
         'session.open',
         {
           sessionId,
           url,
           role: strFlag(flags, 'role'),
+          ephemeral: boolFlag(flags, 'ephemeral'),
           headless: boolFlag(flags, 'headless'),
           ignoreHTTPSErrors: boolFlag(flags, 'strict-https') ? false : true,
           pace: strFlag(flags, 'pace') as any,
           browserChannel: strFlag(flags, 'channel') as any,
+          executablePath: strFlag(flags, 'executable'),
+          viewport,
         },
         sessionId
       );
@@ -349,6 +428,8 @@ async function main(): Promise<void> {
           scopeRef: strFlag(flags, 'scope'),
           find: strFlag(flags, 'find'),
           scrollToFind: strFlag(flags, 'scroll-find'),
+          scrollMaxSteps: strFlag(flags, 'max-steps') ? Number(strFlag(flags, 'max-steps')) : undefined,
+          maxNodes: strFlag(flags, 'max-nodes') ? Number(strFlag(flags, 'max-nodes')) : undefined,
           somPath: strFlag(flags, 'som'),
         },
         sessionId

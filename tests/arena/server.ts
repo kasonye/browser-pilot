@@ -183,6 +183,34 @@ const ARENA_HTML = `<!DOCTYPE html>
         <span id="delayed-job-status">job:idle</span>
       </div>
     </section>
+
+    <!-- 13. v0.8 Closed Shadow DOM, Nested Iframe, Dynamic FileChooser, Async Search Combobox, HTML5 DnD & Wrap Scroll -->
+    <section class="panel">
+      <h2>13. v0.8 Closed Shadow, Nested Iframe, Async Combo &amp; DnD</h2>
+      <div id="closed-shadow-host"></div>
+      <div style="margin-top:6px;">
+        <iframe id="nested-outer-iframe" style="width:100%;height:56px;border:1px solid #94a3b8;"></iframe>
+        <span id="nested-iframe-status">nested:idle</span>
+      </div>
+      <div style="margin-top:6px;">
+        <button id="dynamic-chooser-btn" class="btn">Dynamic File Chooser</button>
+        <span id="dynamic-chooser-status">chooser:idle</span>
+      </div>
+      <div style="margin-top:6px;">
+        <div id="async-search-combo" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="async-combo-popup" aria-label="Async Country Search" style="display:inline-block;padding:5px 10px;border:1px solid #64748b;border-radius:4px;cursor:pointer;">Pick Country</div>
+        <span id="async-combo-status">country:none</span>
+      </div>
+      <div style="margin-top:6px;display:flex;gap:10px;align-items:center;">
+        <div id="dnd-source" draggable="true" style="padding:5px 10px;background:#fef08a;border:1px solid #ca8a04;border-radius:4px;cursor:grab;">Drag Ticket #42</div>
+        <div id="dnd-target" style="padding:5px 14px;background:#dcfce7;border:1px dashed #16a34a;border-radius:4px;">Done Column</div>
+        <span id="dnd-status">dnd:idle</span>
+      </div>
+      <div id="wrap-scroll-box" style="margin-top:6px;height:68px;overflow-y:auto;border:1px solid #94a3b8;padding:4px;">
+        <div id="top-wrap-target" style="padding:4px;background:#e0e7ff;">TOP_WRAP_ITEM</div>
+        <div style="height:420px;padding:6px;">Middle filler area...</div>
+        <div style="padding:4px;">Bottom anchor</div>
+      </div>
+    </section>
   </div>
 
   <!-- Modal Overlay -->
@@ -530,6 +558,102 @@ const ARENA_HTML = `<!DOCTYPE html>
         document.getElementById('delayed-job-status').textContent = 'DELAYED_JOB_FINISHED';
       }, 320);
     });
+
+    // 18. v0.8 Closed Shadow DOM (only pierceable via attachShadow preload hook!)
+    const closedHost = document.getElementById('closed-shadow-host');
+    const closedRoot = closedHost.attachShadow({ mode: 'closed' });
+    closedRoot.innerHTML =
+      '<button id="closed-btn" style="padding:5px 10px;background:#7c3aed;color:#fff;border:none;border-radius:4px;cursor:pointer;">Closed Shadow Trigger</button>' +
+      '<span id="closed-out" style="margin-left:8px;">closed:idle</span>';
+    closedRoot.getElementById('closed-btn').addEventListener('click', () => {
+      setTimeout(() => {
+        closedRoot.getElementById('closed-out').textContent = 'CLOSED_SHADOW_OK';
+      }, 60);
+    });
+
+    // 19. v0.8 2-Level Nested Same-Origin Iframe
+    const outerIfr = document.getElementById('nested-outer-iframe');
+    outerIfr.contentDocument.open();
+    outerIfr.contentDocument.write('<!DOCTYPE html><html><body style="margin:4px;"><iframe id="nested-inner-iframe" style="width:100%;height:42px;border:1px solid #cbd5e1;"></iframe></body></html>');
+    outerIfr.contentDocument.close();
+    const innerIfr = outerIfr.contentDocument.getElementById('nested-inner-iframe');
+    innerIfr.contentDocument.open();
+    innerIfr.contentDocument.write('<!DOCTYPE html><html><body style="margin:4px;"><button id="nested-btn" style="padding:4px 10px;cursor:pointer;">Nested Frame Button</button></body></html>');
+    innerIfr.contentDocument.close();
+    innerIfr.contentDocument.getElementById('nested-btn').addEventListener('click', () => {
+      document.getElementById('nested-iframe-status').textContent = 'NESTED_IFRAME_OK';
+    });
+
+    // 20. v0.8 Dynamic Detached <input type="file"> File Chooser Trigger
+    document.getElementById('dynamic-chooser-btn').addEventListener('click', () => {
+      const detachedInput = document.createElement('input');
+      detachedInput.type = 'file';
+      detachedInput.addEventListener('change', () => {
+        const f = detachedInput.files && detachedInput.files[0];
+        if (f) {
+          document.getElementById('dynamic-chooser-status').textContent = 'DYNAMIC_CHOOSER:' + f.name + ':' + f.size;
+        }
+      });
+      detachedInput.click();
+    });
+
+    // 21. v0.8 Searchable Async Portal Combobox (options ONLY mount after typing into search input!)
+    const asyncCombo = document.getElementById('async-search-combo');
+    asyncCombo.addEventListener('click', () => {
+      if (document.getElementById('async-combo-popup')) return;
+      asyncCombo.setAttribute('aria-expanded', 'true');
+      const pop = document.createElement('div');
+      pop.id = 'async-combo-popup';
+      pop.style.cssText = 'position:fixed;left:40px;top:360px;width:220px;background:#fff;border:1px solid #334155;border-radius:6px;padding:6px;z-index:2100;box-shadow:0 8px 20px rgba(0,0,0,0.2);';
+      const searchInp = document.createElement('input');
+      searchInp.type = 'search';
+      searchInp.placeholder = 'Search country...';
+      searchInp.style.cssText = 'width:100%;padding:4px 6px;margin-bottom:4px;';
+      const list = document.createElement('div');
+      list.setAttribute('role', 'listbox');
+      list.textContent = 'Type to search...';
+      const catalog = ['Singapore', 'Switzerland', 'Sweden', 'Japan'];
+      searchInp.addEventListener('input', () => {
+        const q = searchInp.value.trim().toLowerCase();
+        setTimeout(() => {
+          list.innerHTML = '';
+          catalog.filter((c) => q && c.toLowerCase().includes(q)).forEach((country) => {
+            const opt = document.createElement('div');
+            opt.setAttribute('role', 'option');
+            opt.style.cssText = 'padding:5px 8px;cursor:pointer;';
+            opt.textContent = country;
+            opt.addEventListener('click', () => {
+              asyncCombo.textContent = country;
+              asyncCombo.setAttribute('aria-expanded', 'false');
+              document.getElementById('async-combo-status').textContent = 'COUNTRY:' + country;
+              pop.remove();
+            });
+            list.appendChild(opt);
+          });
+        }, 55);
+      });
+      pop.appendChild(searchInp);
+      pop.appendChild(list);
+      document.body.appendChild(pop);
+      searchInp.focus();
+    });
+
+    // 22. v0.8 HTML5 Native Drag-and-Drop with DataTransfer
+    const dndSrc = document.getElementById('dnd-source');
+    const dndDst = document.getElementById('dnd-target');
+    dndSrc.addEventListener('dragstart', (e) => {
+      if (e.dataTransfer) e.dataTransfer.setData('text/plain', 'TICKET-42');
+    });
+    dndDst.addEventListener('dragover', (e) => e.preventDefault());
+    dndDst.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const payload = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+      document.getElementById('dnd-status').textContent = 'HTML5_DND_OK:' + (payload || 'DROPPED');
+    });
+
+    // 23. v0.8 Pre-scrolled container to test upward wrap-around scrollToFind
+    const wrapBox = document.getElementById('wrap-scroll-box');
+    wrapBox.scrollTop = wrapBox.scrollHeight;
   </script>
 </body>
 </html>`;
