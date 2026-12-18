@@ -30,7 +30,7 @@ describe.skipIf(!hasFirefox)('Firefox Native WebDriver BiDi Cross-Browser Tortur
       headless: true,
       viewport: { width: 1440, height: 900 },
     });
-  }, 35_000);
+  }, 60_000);
 
   afterAll(async () => {
     await session?.close();

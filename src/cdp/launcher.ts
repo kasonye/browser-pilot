@@ -267,7 +267,7 @@ export async function launchManagedBrowser(options: SessionOpenParams): Promise<
 
   // Verify browser responds over CDP pipe immediately
   try {
-    await mux.rootSession.send('Browser.getVersion', undefined, 10_000);
+    await mux.rootSession.send('Browser.getVersion', undefined, 20_000);
   } catch (err) {
     child.kill();
     await mux.close();

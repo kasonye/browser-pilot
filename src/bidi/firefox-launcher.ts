@@ -185,7 +185,7 @@ export async function launchManagedFirefox(options: SessionOpenParams): Promise<
   child.stderr?.on('data', handleOutput);
   child.stdout?.on('data', handleOutput);
 
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + 35_000;
   while (Date.now() < deadline && !wsEndpoint) {
     if (child.exitCode !== null) {
       if (ephemeralRoot) await removeDirBestEffortAsync(ephemeralRoot);

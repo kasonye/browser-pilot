@@ -1128,6 +1128,55 @@ export class ActionActuator {
     });
   }
 
+  private async selectAllTargetText(
+    pageSession: CdpSession,
+    targetSession: CdpSession,
+    binding: InternalNodeBinding
+  ): Promise<void> {
+    // 1. Deterministic DOM selection works identically across macOS, Linux & Windows (Chromium CDP + Firefox BiDi)
+    //    because synthetic CDP Meta+A on macOS bypasses Cocoa AppKit's selectAll: responder without commands!
+    await targetSession
+      .send('Runtime.evaluate', {
+        expression: `(() => {
+          const el = window.__bp?.getElementById(${binding.bpId});
+          if (!el) return;
+          el.focus?.();
+          if (typeof el.select === 'function') {
+            el.select();
+          } else {
+            const doc = el.ownerDocument || document;
+            const sel = doc.defaultView?.getSelection?.();
+            if (sel) {
+              const range = doc.createRange();
+              range.selectNodeContents(el);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          }
+        })()`,
+        ...(binding.contextId !== undefined ? { contextId: binding.contextId } : {}),
+      })
+      .catch(() => {});
+
+    // 2. Also send native Select-All shortcut with Blink editing command `selectAll` for custom editors (Monaco/CodeMirror)
+    const modBit = process.platform === 'darwin' ? 4 : 2;
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      modifiers: modBit,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      ...(this.mux.isBiDi ? {} : { commands: ['selectAll'] }),
+    });
+    await pageSession.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      modifiers: modBit,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+    });
+  }
+
   /**
    * Physical Select-All + Backspace + Input.insertText flow for structured rich-text editors
    * (ProseMirror / TipTap / Slate / Lexical / CodeMirror / Monaco) whose internal state breaks
@@ -1145,21 +1194,7 @@ export class ActionActuator {
       await sleepMs(this.getTimings().postClickToTypeMs);
     }
 
-    const modBit = process.platform === 'darwin' ? 4 : 2;
-    await pageSession.send('Input.dispatchKeyEvent', {
-      type: 'rawKeyDown',
-      modifiers: modBit,
-      key: 'a',
-      code: 'KeyA',
-      windowsVirtualKeyCode: 65,
-    });
-    await pageSession.send('Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      modifiers: modBit,
-      key: 'a',
-      code: 'KeyA',
-      windowsVirtualKeyCode: 65,
-    });
+    await this.selectAllTargetText(pageSession, targetSession, binding);
     await this.dispatchKeyPress(pageSession, 'Backspace');
 
     if (text.length > 0) {
@@ -1196,22 +1231,8 @@ export class ActionActuator {
       await sleepMs(this.getTimings().postClickToTypeMs);
     }
 
-    // Select All (Ctrl+A on Win/Linux, Meta+A on macOS) + Backspace
-    const modBit = process.platform === 'darwin' ? 4 : 2;
-    await pageSession.send('Input.dispatchKeyEvent', {
-      type: 'rawKeyDown',
-      modifiers: modBit,
-      key: 'a',
-      code: 'KeyA',
-      windowsVirtualKeyCode: 65,
-    });
-    await pageSession.send('Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      modifiers: modBit,
-      key: 'a',
-      code: 'KeyA',
-      windowsVirtualKeyCode: 65,
-    });
+    // Select All (cross-OS macOS/Linux/Windows safe) + Backspace
+    await this.selectAllTargetText(pageSession, targetSession, binding);
     await this.dispatchKeyPress(pageSession, 'Backspace');
 
     // Type character-by-character: ASCII uses full keyDown/keyUp for keydown-driven masks;
